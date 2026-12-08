@@ -344,7 +344,7 @@ def run_simulated_health_demo(
 
     out_df = run_detectors(train_df, test_df, feature_cols, detector_type=detector_type, threshold_pct=threshold_pct)
     out_df["ground_truth"] = test_df["ground_truth"].fillna(0).astype(int).values
-    sequences = extract_sequences_from_labels(test_df["ground_truth"])
+    sequences = test_df["ground_truth"]
     metrics = evaluate_predictions(out_df, sequences)
     root_cause, triage_log = extract_triage_and_rca(out_df, test_df)
 
