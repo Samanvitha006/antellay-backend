@@ -8,9 +8,11 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from telemanom_engine import (
     BENCHMARK_CHANNELS,
+    SUBSYSTEM_KEYWORD_MAP,
+    evaluate_predictions,
+    generate_simulated_health_telemetry,
     load_channel_data,
     run_detectors,
-    evaluate_predictions,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
@@ -18,7 +20,7 @@ logger = logging.getLogger("antellay-aegis")
 
 app = FastAPI(
     title="ANTELLAY AEGIS Telemetry API",
-    version="2.0.0",
+    version="2.1.0",
     description="Satellite telemetry anomaly detection, root-cause hypothesis generation, and predictive health API.",
 )
 
@@ -44,7 +46,7 @@ MIN_TEST_ROWS = 12
 
 @app.get("/health")
 def health_check():
-    return {"status": "healthy", "service": "antellay-aegis-backend", "version": "2.0.0"}
+    return {"status": "healthy", "service": "antellay-aegis-backend", "version": "2.1.0"}
 
 
 @app.get("/channels")
@@ -97,7 +99,6 @@ def fit_and_apply_train_imputation(
     train_out = train_df.copy()
     test_out = test_df.copy()
 
-    # Causal interpolation within each partition only; imputation stats learned strictly from train_out
     train_out[feature_cols] = train_out[feature_cols].interpolate(method="linear", limit_direction="forward")
     test_out[feature_cols] = test_out[feature_cols].interpolate(method="linear", limit_direction="forward")
 
@@ -131,60 +132,73 @@ def extract_sequences_from_labels(gt_series: pd.Series) -> list[list[int]]:
     return sequences
 
 
-def build_predictive_health(df: pd.DataFrame) -> dict:
-    lower_cols = [c.lower() for c in df.columns]
+def build_predictive_health(df: pd.DataFrame, is_simulated: bool = False) -> dict:
+    lower_map = {c.lower(): c for c in df.columns}
     battery_col = next(
-        (df.columns[lower_cols.index(k)] for k in ["battery", "soc", "battery_pct", "state_of_charge"] if k in lower_cols),
+        (lower_map[k] for k in ["battery_pct", "battery", "soc", "state_of_charge"] if k in lower_map),
         None,
     )
 
     if not battery_col:
         return {
             "available": False,
-            "is_simulated": False,
+            "is_simulated": is_simulated,
             "battery_level": "N/A",
             "time_to_critical": "N/A",
             "risk_level": "N/A",
-            "limitation": "Battery/SoC telemetry parameter not present in this dataset.",
+            "limitation": "Battery/SoC telemetry column not present in this dataset.",
         }
 
     series = pd.to_numeric(df[battery_col], errors="coerce").dropna()
     if series.empty:
         return {
             "available": False,
-            "is_simulated": False,
+            "is_simulated": is_simulated,
             "battery_level": "N/A",
             "time_to_critical": "N/A",
             "risk_level": "N/A",
-            "limitation": f"Column '{battery_col}' contains no valid numeric values.",
+            "limitation": f"Column '{battery_col}' has only missing/non-numeric entries.",
         }
 
     current_val = float(series.iloc[-1])
-    if len(series) >= 5:
-        slope = float(series.iloc[-1] - series.iloc[-5]) / 5.0
-        if np.isclose(slope, 0.0, atol=1e-4):
-            ttc = "Steady / Constant"
-            risk = "LOW RISK" if current_val >= 40 else "HIGH RISK"
-        elif slope > 0:
-            ttc = "Charging / Increasing"
-            risk = "LOW RISK"
-        elif current_val <= 40:
-            ttc = "0 steps (Below 40% threshold)"
-            risk = "HIGH RISK"
-        else:
-            steps_to_40 = max(1, int((current_val - 40.0) / abs(slope)))
-            ttc = f"~ {steps_to_40} steps"
-            risk = "HIGH RISK" if steps_to_40 < 20 else "MODERATE"
+    if len(series) < 5:
+        return {
+            "available": True,
+            "is_simulated": is_simulated,
+            "battery_level": f"{current_val:.1f}%",
+            "time_to_critical": "N/A (Short Series)",
+            "risk_level": "INSUFFICIENT DATA",
+            "limitation": "Requires at least 5 valid samples for slope estimate; human review required.",
+        }
+
+    window = series.iloc[-5:].to_numpy(dtype=float)
+    noise_std = float(np.std(np.diff(window))) if len(window) > 1 else 0.0
+    slope = float(window[-1] - window[0]) / max(1, len(window) - 1)
+
+    if abs(slope) <= 0.02 and noise_std <= 0.05:
+        ttc = "Steady / Constant"
+        risk = "HIGH RISK" if current_val < 40.0 else "LOW RISK"
+    elif slope > 0.02:
+        ttc = "Charging / Increasing"
+        risk = "LOW RISK"
+    elif current_val <= 40.0:
+        ttc = "0 steps (Below 40% critical floor)"
+        risk = "HIGH RISK"
     else:
-        ttc, risk = "N/A", "INSUFFICIENT DATA"
+        steps_to_40 = max(1, int(np.ceil((current_val - 40.0) / abs(slope))))
+        ttc = f"~ {steps_to_40} steps"
+        risk = "HIGH RISK" if steps_to_40 < 20 else "MODERATE"
+
+    noise_note = f" Noisy window detected (diff std={noise_std:.2f})." if noise_std > 1.0 else ""
+    sim_note = " Simulated telemetry values/estimates; not live spacecraft data." if is_simulated else ""
 
     return {
         "available": True,
-        "is_simulated": False,
+        "is_simulated": is_simulated,
         "battery_level": f"{current_val:.1f}%",
         "time_to_critical": ttc,
         "risk_level": risk,
-        "limitation": "Linear extrapolation over recent window; prototype estimate requiring human review.",
+        "limitation": f"Short-window linear extrapolation (prototype estimate requiring human review).{noise_note}{sim_note}",
     }
 
 
@@ -192,21 +206,40 @@ def extract_triage_and_rca(out_df: pd.DataFrame, df: pd.DataFrame) -> tuple[dict
     anomalies = out_df[out_df["Predicted_Anomaly"] == 1]
     lower_cols = [c.lower() for c in df.columns]
 
-    if any(k in lower_cols for k in ["voltage", "battery", "soc", "power", "current"]):
-        suspect = "Power / Battery Subsystem"
-    elif any(k in lower_cols for k in ["temp", "temperature", "thermal"]):
-        suspect = "Thermal Control Subsystem"
-    elif any(k in lower_cols for k in ["signal", "rssi", "snr", "comm"]):
-        suspect = "Communications Subsystem"
+    matched_subsystems = []
+    for subsystem, keywords in SUBSYSTEM_KEYWORD_MAP.items():
+        matching_cols = [c for c in df.columns if any(kw in c.lower() for kw in keywords)]
+        if matching_cols:
+            matched_subsystems.append({
+                "subsystem": subsystem,
+                "supporting_channels": matching_cols,
+                "score": len(matching_cols),
+                "uncertainty": "Moderate — heuristic keyword/statistical prototype mapping",
+            })
+
+    matched_subsystems.sort(key=lambda item: item["score"], reverse=True)
+
+    if not matched_subsystems:
+        has_generic_val = any(k in lower_cols for k in ["value"])
+        ranked_hypotheses = [{
+            "subsystem": "Anonymized / Insufficient Subsystem Metadata",
+            "supporting_channels": ["value"] if has_generic_val else list(df.columns[:3]),
+            "score": 0,
+            "uncertainty": "High — dimensionless/anonymized telemetry lacks physical subsystem tags",
+        }]
+        primary_suspect = "Anonymized / Insufficient Subsystem Metadata"
     else:
-        suspect = "Anonymized / Insufficient Subsystem Metadata"
+        ranked_hypotheses = matched_subsystems
+        primary_suspect = ranked_hypotheses[0]["subsystem"]
 
     if anomalies.empty:
         return (
             {
                 "status": "nominal",
-                "disclaimer": "AI-generated hypothesis requiring human engineering review.",
+                "is_hypothesis": True,
+                "disclaimer": "AI/statistical hypothesis requiring human engineering review — not a confirmed fault.",
                 "primary_suspect": "None detected",
+                "ranked_hypotheses": ranked_hypotheses,
                 "evidence": ["No anomalous intervals exceeded the calibrated threshold."],
                 "triage_action": "Continue nominal monitoring.",
             },
@@ -217,7 +250,8 @@ def extract_triage_and_rca(out_df: pd.DataFrame, df: pd.DataFrame) -> tuple[dict
     triage_cols = [
         c for c in [
             "timestep", "value", "baseline_value", "Anomaly_Score", "Severity",
-            "Supporting_Evidence", "Hypothesis", "Triage_Action", "ground_truth"
+            "Anomaly_Pattern", "Pattern_Evidence", "Supporting_Evidence",
+            "Hypothesis", "Triage_Action", "ground_truth"
         ]
         if c in anomalies.columns
     ]
@@ -225,9 +259,12 @@ def extract_triage_and_rca(out_df: pd.DataFrame, df: pd.DataFrame) -> tuple[dict
 
     root_cause = {
         "status": "hypothesis",
-        "disclaimer": "AI-generated hypothesis requiring human engineering review.",
-        "primary_suspect": suspect,
+        "is_hypothesis": True,
+        "disclaimer": "AI/statistical hypothesis requiring human engineering review — not a confirmed fault.",
+        "primary_suspect": primary_suspect,
+        "ranked_hypotheses": ranked_hypotheses,
         "evidence": [
+            str(latest_anom.get("Pattern_Evidence", "Window pattern evidence recorded.")),
             str(latest_anom.get("Supporting_Evidence", "Statistical deviation detected.")),
             str(latest_anom.get("Hypothesis", "Correlated channel anomaly hypothesis.")),
         ],
@@ -256,7 +293,10 @@ def analyze_benchmark(
         root_cause, triage_log = extract_triage_and_rca(out_df, bundle["test_df"])
 
         pred_cols = [
-            c for c in ["timestep", "value", "baseline_value", "Predicted_Anomaly", "Anomaly_Score", "Severity", "ground_truth"]
+            c for c in [
+                "timestep", "value", "baseline_value", "Predicted_Anomaly",
+                "Anomaly_Score", "Severity", "Anomaly_Pattern", "ground_truth"
+            ]
             if c in out_df.columns
         ]
 
@@ -270,6 +310,9 @@ def analyze_benchmark(
                     else f"NASA Telemanom Public Benchmark ({bundle['spacecraft']} · {channel})"
                 ),
                 "is_live": False,
+                "is_simulated": bool(bundle.get("is_synthetic")),
+                "spacecraft": bundle["spacecraft"],
+                "channel": channel,
                 "disclosure": (
                     "Offline synthetic fallback telemetry with an injected anomaly. Not live spacecraft data."
                     if bundle.get("is_synthetic")
@@ -277,14 +320,60 @@ def analyze_benchmark(
                 ),
             },
             "metrics": metrics,
+            "multi_channel": out_df.attrs.get("multi_channel_summary", {}),
             "predictions": out_df[pred_cols].tail(200).to_dict(orient="records"),
             "root_cause": root_cause,
             "triage_log": triage_log,
-            "predictive_health": build_predictive_health(bundle["test_df"]),
+            "predictive_health": build_predictive_health(bundle["test_df"], is_simulated=bool(bundle.get("is_synthetic"))),
         }
     except Exception as e:
         logger.exception("Benchmark inference failed")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/simulated-health-demo")
+def run_simulated_health_demo(
+    detector_type: str = Query(default="Isolation Forest (Unsupervised ML)"),
+    threshold_pct: float = Query(default=2.0, ge=0.5, le=10.0),
+):
+    sim_df = generate_simulated_health_telemetry(120)
+    raw_df, feature_cols = prepare_dataframe_for_split(sim_df)
+    split_idx = int(len(raw_df) * 0.6)
+    split_idx = max(MIN_TRAIN_ROWS, min(split_idx, len(raw_df) - MIN_TEST_ROWS))
+    train_df, test_df = fit_and_apply_train_imputation(raw_df.iloc[:split_idx], raw_df.iloc[split_idx:], feature_cols)
+
+    out_df = run_detectors(train_df, test_df, feature_cols, detector_type=detector_type, threshold_pct=threshold_pct)
+    out_df["ground_truth"] = test_df["ground_truth"].fillna(0).astype(int).values
+    sequences = extract_sequences_from_labels(test_df["ground_truth"])
+    metrics = evaluate_predictions(out_df, sequences)
+    root_cause, triage_log = extract_triage_and_rca(out_df, test_df)
+
+    pred_cols = [
+        c for c in [
+            "timestep", "value", "baseline_value", "Predicted_Anomaly",
+            "Anomaly_Score", "Severity", "Anomaly_Pattern", "ground_truth"
+        ]
+        if c in out_df.columns
+    ]
+
+    return {
+        "status": "success",
+        "data_source": {
+            "type": "simulated_demo",
+            "label": "Simulated Telemetry Demo (Battery / Voltage / Thermal)",
+            "is_live": False,
+            "is_simulated": True,
+            "spacecraft": "Simulated Prototype Bus",
+            "channel": "SIM-PWR-THM",
+            "disclosure": "Clearly labelled simulated telemetry for prototype demonstration only. Not real or live spacecraft data.",
+        },
+        "metrics": metrics,
+        "multi_channel": out_df.attrs.get("multi_channel_summary", {}),
+        "predictions": out_df[pred_cols].tail(200).to_dict(orient="records"),
+        "root_cause": root_cause,
+        "triage_log": triage_log,
+        "predictive_health": build_predictive_health(test_df, is_simulated=True),
+    }
 
 
 @app.post("/upload-telemetry")
@@ -308,7 +397,6 @@ async def upload_custom_telemetry(
 
     raw_df, feature_cols = prepare_dataframe_for_split(df)
 
-    # Strict chronological, non-overlapping split before any learned preprocessing
     split_idx = int(len(raw_df) * 0.6)
     split_idx = max(MIN_TRAIN_ROWS, min(split_idx, len(raw_df) - MIN_TEST_ROWS))
     train_raw = raw_df.iloc[:split_idx].copy()
@@ -338,7 +426,10 @@ async def upload_custom_telemetry(
     root_cause, triage_log = extract_triage_and_rca(out_df, test_df)
 
     pred_cols = [
-        c for c in ["timestep", "value", "baseline_value", "Predicted_Anomaly", "Anomaly_Score", "Severity", "ground_truth"]
+        c for c in [
+            "timestep", "value", "baseline_value", "Predicted_Anomaly",
+            "Anomaly_Score", "Severity", "Anomaly_Pattern", "ground_truth"
+        ]
         if c in out_df.columns
     ]
 
@@ -348,11 +439,13 @@ async def upload_custom_telemetry(
             "type": "customer_upload",
             "label": f"Uploaded Telemetry ({filename})",
             "is_live": False,
+            "is_simulated": False,
             "disclosure": disclosure,
         },
         "metrics": metrics,
+        "multi_channel": out_df.attrs.get("multi_channel_summary", {}),
         "predictions": out_df[pred_cols].tail(200).to_dict(orient="records"),
         "root_cause": root_cause,
         "triage_log": triage_log,
-        "predictive_health": build_predictive_health(test_df),
+        "predictive_health": build_predictive_health(test_df, is_simulated=False),
     }
