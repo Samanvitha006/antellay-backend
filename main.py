@@ -450,18 +450,18 @@ async def upload_custom_telemetry(
         sequences = []
         start_step = None
 
-   for idx, flag in enumerate(gt_vals):
-       if flag == 1 and start_step is None:
-           start_step = int(step_vals[idx])
-       elif flag == 0 and start_step is not None:
-           sequences.append([start_step, int(step_vals[idx - 1])])
-           start_step = None
+        for idx, flag in enumerate(gt_vals):
+            if flag == 1 and start_step is None:
+                start_step = int(step_vals[idx])
+            elif flag == 0 and start_step is not None:
+               sequences.append([start_step, int(step_vals[idx - 1])])
+               start_step = None
 
-  if start_step is not None:
-      sequences.append([start_step, int(step_vals[-1])])
+        if start_step is not None:
+            sequences.append([start_step, int(step_vals[-1])])
 
 
-   metrics = evaluate_predictions(out_df, sequences)
+         metrics = evaluate_predictions(out_df, sequences)
         disclosure = "User-uploaded telemetry file with ground-truth labels — supervised metrics dynamically computed."
   else:
         metrics = {
