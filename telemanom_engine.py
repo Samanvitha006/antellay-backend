@@ -509,3 +509,58 @@ def evaluate_predictions(test_df: pd.DataFrame, anomaly_sequences: list) -> dict
         "detected_sequences": detected_sequences,
         "mean_detection_delay": round(mean_delay, 1) if mean_delay is not None else "N/A",
     }
+def evaluate_benchmark_channels(
+    channels: list[str],
+    detector_type: str = "Isolation Forest (Unsupervised ML)",
+    threshold_pct: float = 2.0,
+) -> list[dict]:
+    summary_rows = []
+    for ch in channels:
+        try:
+            bundle = load_channel_data(ch)
+            train_df = bundle["train_df"]
+            test_df = bundle["test_df"]
+            sequences = bundle.get("anomaly_sequences", [])
+            feature_cols = [c for c in ["value"] if c in test_df.columns]
+            if not feature_cols:
+                feature_cols = [
+                    c for c in test_df.select_dtypes(include="number").columns
+                    if c not in {"timestep", "ground_truth"}
+                ]
+            out_df = run_detectors(
+                train_df,
+                test_df,
+                feature_cols,
+                detector_type=detector_type,
+                threshold_pct=threshold_pct,
+            )
+            has_gt = "ground_truth" in test_df.columns and test_df["ground_truth"].notna().any()
+            if has_gt:
+                eval_df = out_df.copy()
+                eval_df["ground_truth"] = test_df["ground_truth"].fillna(0).astype(int).values
+                metrics = evaluate_predictions(eval_df, sequences)
+            else:
+                metrics = {
+                    "precision": None,
+                    "recall": None,
+                    "f1": None,
+                    "false_positive_rate": None,
+                    "sequences_caught": 0,
+                    "total_sequences": len(sequences),
+                    "mean_detection_delay": "N/A",
+                }
+            summary_rows.append({
+                "channel": ch,
+                "source_type": bundle.get("source_type", "nasa_benchmark"),
+                "is_synthetic": bool(bundle.get("is_synthetic", False)),
+                "flagged_count": int(out_df["Predicted_Anomaly"].sum()),
+                "has_ground_truth": bool(has_gt),
+                "metrics": metrics,
+            })
+        except Exception as exc:
+            summary_rows.append({
+                "channel": ch,
+                "status": "error",
+                "error": str(exc),
+            })
+    return summary_rows
