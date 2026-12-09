@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from telemanom_engine import (
     BENCHMARK_CHANNELS,
     SUBSYSTEM_KEYWORD_MAP,
+    evaluate_benchmark_channels,
     evaluate_predictions,
     generate_simulated_health_telemetry,
     load_channel_data,
@@ -52,6 +53,28 @@ def health_check():
 @app.get("/channels")
 def list_channels():
     return {"channels": BENCHMARK_CHANNELS}
+
+@app.get("/benchmark-summary")
+def benchmark_summary(
+    channels: str = Query(default="P-1,S-1,E-1,T-1"),
+    detector_type: str = Query(default="Isolation Forest (Unsupervised ML)"),
+    threshold_pct: float = Query(default=2.0, ge=0.5, le=10.0),
+):
+    channel_list = [c.strip() for c in channels.split(",") if c.strip()]
+    if not channel_list:
+        raise HTTPException(status_code=400, detail="Provide at least one benchmark channel ID.")
+    results = evaluate_benchmark_channels(
+        channels=channel_list,
+        detector_type=detector_type,
+        threshold_pct=threshold_pct,
+    )
+    return {
+        "status": "success",
+        "detector_type": detector_type,
+        "threshold_pct": threshold_pct,
+        "evaluation_method": "Held-out Telemanom test split; pointwise precision/recall/F1/FPR + sequence catch rate & detection delay",
+        "results": results,
+    }
 
 
 def prepare_dataframe_for_split(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
