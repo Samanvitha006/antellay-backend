@@ -461,7 +461,7 @@ async def upload_custom_telemetry(
             sequences.append([start_step, int(step_vals[-1])])
 
 
-         metrics = evaluate_predictions(out_df, sequences)
+        metrics = evaluate_predictions(out_df, sequences)
         disclosure = "User-uploaded telemetry file with ground-truth labels — supervised metrics dynamically computed."
   else:
         metrics = {
