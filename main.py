@@ -54,6 +54,7 @@ def health_check():
 def list_channels():
     return {"channels": BENCHMARK_CHANNELS}
 
+
 @app.get("/benchmark-summary")
 def benchmark_summary(
     channels: str = Query(default="P-1,S-1,E-1,T-1"),
@@ -373,11 +374,11 @@ def run_simulated_health_demo(
     start_step = None
 
     for idx, flag in enumerate(gt_vals):
-       if flag == 1 and start_step is None:
-        start_step = int(step_vals[idx])
-       elif flag == 0 and start_step is not None:
-        sequences.append([start_step, int(step_vals[idx - 1])])
-        start_step = None
+        if flag == 1 and start_step is None:
+            start_step = int(step_vals[idx])
+        elif flag == 0 and start_step is not None:
+            sequences.append([start_step, int(step_vals[idx - 1])])
+            start_step = None
 
     if start_step is not None:
         sequences.append([start_step, int(step_vals[-1])])
@@ -454,25 +455,24 @@ async def upload_custom_telemetry(
             if flag == 1 and start_step is None:
                 start_step = int(step_vals[idx])
             elif flag == 0 and start_step is not None:
-               sequences.append([start_step, int(step_vals[idx - 1])])
-               start_step = None
+                sequences.append([start_step, int(step_vals[idx - 1])])
+                start_step = None
 
         if start_step is not None:
             sequences.append([start_step, int(step_vals[-1])])
 
-
         metrics = evaluate_predictions(out_df, sequences)
         disclosure = "User-uploaded telemetry file with ground-truth labels — supervised metrics dynamically computed."
-        else:
-             metrics = {
-             "precision": None,
-             "recall": None,
-             "f1": None,
-             "fpr": None,
-             "detected_sequences": None,
-             "total_sequences": None,
-             "mean_detection_delay": "N/A",
-         }
+    else:
+        metrics = {
+            "precision": None,
+            "recall": None,
+            "f1": None,
+            "fpr": None,
+            "detected_sequences": None,
+            "total_sequences": None,
+            "mean_detection_delay": "N/A",
+        }
         disclosure = "User-uploaded telemetry file without ground-truth labels — supervised metrics are N/A."
 
     root_cause, triage_log = extract_triage_and_rca(out_df, test_df)
