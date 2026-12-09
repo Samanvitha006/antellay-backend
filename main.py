@@ -445,10 +445,25 @@ async def upload_custom_telemetry(
 
     if has_ground_truth:
         out_df["ground_truth"] = test_df["ground_truth"].fillna(0).astype(int).values
-        sequences = extract_sequences_from_labels(test_df["ground_truth"])
-        metrics = evaluate_predictions(out_df, sequences)
+        gt_vals = test_df["ground_truth"].fillna(0).astype(int).to_numpy()
+        step_vals = test_df["timestep"].to_numpy()
+        sequences = []
+        start_step = None
+
+   for idx, flag in enumerate(gt_vals):
+       if flag == 1 and start_step is None:
+           start_step = int(step_vals[idx])
+       elif flag == 0 and start_step is not None:
+           sequences.append([start_step, int(step_vals[idx - 1])])
+           start_step = None
+
+  if start_step is not None:
+      sequences.append([start_step, int(step_vals[-1])])
+
+
+   metrics = evaluate_predictions(out_df, sequences)
         disclosure = "User-uploaded telemetry file with ground-truth labels — supervised metrics dynamically computed."
-    else:
+  else:
         metrics = {
             "precision": None,
             "recall": None,
