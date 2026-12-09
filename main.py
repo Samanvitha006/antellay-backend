@@ -463,16 +463,16 @@ async def upload_custom_telemetry(
 
         metrics = evaluate_predictions(out_df, sequences)
         disclosure = "User-uploaded telemetry file with ground-truth labels — supervised metrics dynamically computed."
-  else:
-        metrics = {
-            "precision": None,
-            "recall": None,
-            "f1": None,
-            "fpr": None,
-            "detected_sequences": None,
-            "total_sequences": None,
-            "mean_detection_delay": "N/A",
-        }
+        else:
+             metrics = {
+             "precision": None,
+             "recall": None,
+             "f1": None,
+             "fpr": None,
+             "detected_sequences": None,
+             "total_sequences": None,
+             "mean_detection_delay": "N/A",
+         }
         disclosure = "User-uploaded telemetry file without ground-truth labels — supervised metrics are N/A."
 
     root_cause, triage_log = extract_triage_and_rca(out_df, test_df)
