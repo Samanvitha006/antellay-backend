@@ -357,7 +357,7 @@ def run_simulated_health_demo(
         start_step = None
 
     if start_step is not None:
-    sequences.append([start_step, int(step_vals[-1])])
+        sequences.append([start_step, int(step_vals[-1])])
 
     metrics = evaluate_predictions(out_df, sequences)
     root_cause, triage_log = extract_triage_and_rca(out_df, test_df)
