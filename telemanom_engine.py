@@ -1,47 +1,74 @@
 import ast
 import json
 import os
+import re
 import urllib.request
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import IsolationForest
-from sklearn.metrics import confusion_matrix, f1_score, precision_score, recall_score
 from sklearn.preprocessing import RobustScaler
 
-LABELS_URL = "https://raw.githubusercontent.com/khundman/telemanom/master/labeled_anomalies.csv"
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "telemetry_cache")
+os.makedirs(DATA_DIR, exist_ok=True)
 
-BENCHMARK_CHANNELS = [
-    "P-1", "S-1", "E-1", "E-2", "E-3", "T-1", "T-2", "G-1", "D-1", "A-1", "M-1", "F-1"
-]
-
-SUBSYSTEM_KEYWORD_MAP: dict[str, list[str]] = {
-    "Power / Battery Subsystem": ["battery", "soc", "state_of_charge", "voltage", "volt", "current", "amp", "power", "watt", "solar"],
-    "Thermal Control Subsystem": ["temp", "temperature", "thermal", "heat", "heater", "radiator", "cool"],
-    "Communications Subsystem": ["signal", "rssi", "snr", "comm", "rf", "downlink", "uplink", "antenna", "bit_error"],
-    "Attitude & Propulsion Subsystem": ["attitude", "gyro", "wheel", "reaction", "thruster", "prop", "pitch", "roll", "yaw", "torque"],
+ALLOWED_DETECTORS = {
+    "Isolation Forest (Unsupervised ML)",
+    "Rolling Robust Baseline",
 }
 
+CHANNEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
-def load_labels_metadata() -> pd.DataFrame:
-    return pd.read_csv(LABELS_URL)
+BENCHMARK_CHANNELS = {
+    "P-1": {"spacecraft": "SMAP", "description": "Power Subsystem Bus Current/Voltage"},
+    "S-1": {"spacecraft": "SMAP", "description": "Solar Array Telemetry"},
+    "E-1": {"spacecraft": "SMAP", "description": "Environmental / Thermal Sensor"},
+    "T-1": {"spacecraft": "MSL", "description": "Thermal Control Loop"},
+    "M-1": {"spacecraft": "MSL", "description": "Mobility / Actuator Telemetry"},
+    "F-1": {"spacecraft": "MSL", "description": "Flight Avionics Bus"},
+}
+
+SUBSYSTEM_KEYWORD_MAP = {
+    "Power / Battery Subsystem": ["voltage", "bus_v", "battery", "soc", "state_of_charge", "current", "power", "solar"],
+    "Thermal Control Subsystem": ["temp", "thermal", "heater", "radiator", "coolant"],
+    "Attitude & Orbit Control (ADCS)": ["gyro", "wheel", "attitude", "star", "magnetorquer", "momentum"],
+    "Telemetry, Tracking & Command (TT&C)": ["rf", "signal", "transponder", "antenna", "snr", "link"],
+    "Propulsion / Thruster Subsystem": ["prop", "thruster", "fuel", "tank", "pressure", "valve"],
+}
+
+BASE_TELEMANOM_URL = "https://raw.githubusercontent.com/khundman/telemanom/master/data"
+LABELS_URL = "https://raw.githubusercontent.com/khundman/telemanom/master/labeled_anomalies.csv"
 
 
-def validate_and_clean_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
-    if df is None or df.empty:
-        raise ValueError("Dataset is empty.")
-    df = df.copy()
-    if "timestep" not in df.columns:
-        df["timestep"] = np.arange(len(df))
-    df = df.sort_values("timestep").drop_duplicates(subset=["timestep"]).reset_index(drop=True)
-    feature_cols = [c for c in df.columns if c not in ["timestep", "ground_truth", "sequence_id"]]
-    for col in feature_cols:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-    df[feature_cols] = df[feature_cols].replace([np.inf, -np.inf], np.nan).ffill().bfill().fillna(0.0)
-    return df, feature_cols
+def _resolve_safe_cache_path(filename: str) -> str:
+    """Resolve filename strictly inside DATA_DIR to block path traversal."""
+    base_dir = os.path.realpath(DATA_DIR)
+    candidate = os.path.realpath(os.path.join(base_dir, filename))
+    if os.path.commonpath([base_dir, candidate]) != base_dir:
+        raise ValueError(f"Unsafe cache path rejected: {filename}")
+    return candidate
+
+
+def _validate_channel(chan_id: str) -> str:
+    clean = (chan_id or "").strip()
+    if not CHANNEL_ID_PATTERN.match(clean) or clean not in BENCHMARK_CHANNELS:
+        raise ValueError(f"Invalid or unsupported channel ID: '{chan_id}'")
+    return clean
 
 
 def _provenance_path(chan_id: str) -> str:
-    return f"data/provenance_{chan_id}.json"
+    safe_chan = _validate_channel(chan_id)
+    return _resolve_safe_cache_path(f"provenance_{safe_chan}.json")
+
+
+def _write_provenance(chan_id: str, is_synthetic: bool, spacecraft: str) -> None:
+    payload = {
+        "channel": chan_id,
+        "spacecraft": spacecraft,
+        "is_synthetic": bool(is_synthetic),
+        "source_type": "synthetic_demo" if is_synthetic else "public_benchmark",
+    }
+    with open(_provenance_path(chan_id), "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
 
 
 def _read_provenance(chan_id: str) -> dict | None:
@@ -50,284 +77,223 @@ def _read_provenance(chan_id: str) -> dict | None:
         return None
     try:
         with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict) and "is_synthetic" in data:
-            return data
-    except (OSError, json.JSONDecodeError):
+            return json.load(f)
+    except Exception:
         return None
-    return None
 
 
-def _write_provenance(chan_id: str, payload: dict) -> None:
-    os.makedirs("data", exist_ok=True)
-    with open(_provenance_path(chan_id), "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
+def _generate_synthetic_channel(chan_id: str, n_train: int = 800, n_test: int = 500) -> tuple[pd.DataFrame, pd.DataFrame, list]:
+    rng = np.random.default_rng(abs(hash(chan_id)) % (2**32))
+    t_train = np.arange(n_train)
+    train_vals = 0.5 * np.sin(2 * np.pi * t_train / 60.0) + rng.normal(0, 0.08, n_train)
 
+    t_test = np.arange(n_test)
+    test_vals = 0.5 * np.sin(2 * np.pi * (t_test + n_train) / 60.0) + rng.normal(0, 0.08, n_test)
+    gt = np.zeros(n_test, dtype=int)
 
-def _generate_synthetic_channel(chan_id: str, train_path: str, test_path: str) -> dict:
-    seed = sum(ord(ch) for ch in chan_id) + 42
-    rng = np.random.default_rng(seed)
-    timesteps = np.arange(1500)
+    # Inject a realistic multi-point gradual drift + shift event
+    anom_start, anom_end = 280, 310
+    drift = np.linspace(0.0, 2.2, anom_end - anom_start + 1)
+    test_vals[anom_start : anom_end + 1] += drift
+    gt[anom_start : anom_end + 1] = 1
 
-    train_data = pd.DataFrame({
-        "timestep": timesteps[:1000],
-        "value": np.sin(timesteps[:1000] / 20.0) + rng.normal(0.0, 0.1, 1000),
-    })
-    test_data = pd.DataFrame({
-        "timestep": timesteps[1000:],
-        "value": np.sin(timesteps[1000:] / 20.0) + rng.normal(0.0, 0.1, 500),
-    })
-    test_data.loc[200:230, "value"] += 5.5
-    for i in range(5):
-        train_data[f"cmd_{i}"] = 0
-        test_data[f"cmd_{i}"] = 0
-
-    train_data.to_parquet(train_path, index=False)
-    test_data.to_parquet(test_path, index=False)
-
-    manifest = {
-        "chan_id": chan_id,
-        "source_type": "synthetic_demo",
-        "is_synthetic": True,
-        "spacecraft": "Synthetic Fallback",
-        "anomaly_sequences": [[1200, 1230]],
-        "anomaly_classes": ["synthetic_spike"],
-    }
-    _write_provenance(chan_id, manifest)
-    return manifest
+    train_df = pd.DataFrame({"timestep": t_train, "value": train_vals})
+    test_df = pd.DataFrame({"timestep": t_test, "value": test_vals, "ground_truth": gt})
+    return train_df, test_df, [[anom_start, anom_end]]
 
 
 def load_channel_data(chan_id: str) -> dict:
-    os.makedirs("data/train", exist_ok=True)
-    os.makedirs("data/test", exist_ok=True)
+    chan_id = _validate_channel(chan_id)
+    meta = BENCHMARK_CHANNELS[chan_id]
+    spacecraft = meta["spacecraft"]
 
-    train_path = f"data/train/{chan_id}.parquet"
-    test_path = f"data/test/{chan_id}.parquet"
+    train_path = _resolve_safe_cache_path(f"{chan_id}_train.parquet")
+    test_path = _resolve_safe_cache_path(f"{chan_id}_test.parquet")
+    seq_path = _resolve_safe_cache_path(f"{chan_id}_sequences.json")
 
-    train_url = f"https://huggingface.co/datasets/appleparan/telemanom/raw/main/train/{chan_id}.parquet"
-    test_url = f"https://huggingface.co/datasets/appleparan/telemanom/raw/main/test/{chan_id}.parquet"
-
-    files_exist = os.path.exists(train_path) and os.path.exists(test_path)
-    manifest = _read_provenance(chan_id) if files_exist else None
-
-    if not files_exist:
-        try:
-            urllib.request.urlretrieve(train_url, train_path)
-            urllib.request.urlretrieve(test_url, test_path)
-            manifest = {
-                "chan_id": chan_id,
-                "source_type": "public_benchmark",
-                "is_synthetic": False,
-                "spacecraft": "Unknown",
-                "anomaly_sequences": [],
-                "anomaly_classes": [],
-            }
-            _write_provenance(chan_id, manifest)
-        except Exception:
-            manifest = _generate_synthetic_channel(chan_id, train_path, test_path)
-    elif manifest is None:
-        manifest = {
-            "chan_id": chan_id,
-            "source_type": "synthetic_demo",
-            "is_synthetic": True,
-            "spacecraft": "Synthetic Fallback",
-            "anomaly_sequences": [[1200, 1230]],
-            "anomaly_classes": ["synthetic_cached"],
+    if os.path.exists(train_path) and os.path.exists(test_path) and os.path.exists(seq_path):
+        train_df = pd.read_parquet(train_path)
+        test_df = pd.read_parquet(test_path)
+        with open(seq_path, "r", encoding="utf-8") as f:
+            sequences = json.load(f)
+        prov = _read_provenance(chan_id)
+        is_synthetic = True if prov is None else bool(prov.get("is_synthetic", True))
+        return {
+            "channel": chan_id,
+            "spacecraft": spacecraft,
+            "train_df": train_df,
+            "test_df": test_df,
+            "anomaly_sequences": sequences,
+            "feature_cols": ["value"],
+            "is_synthetic": is_synthetic,
         }
-        _write_provenance(chan_id, manifest)
 
-    is_synthetic = bool(manifest.get("is_synthetic", True))
-    train_raw = pd.read_parquet(train_path)
-    test_raw = pd.read_parquet(test_path)
+    try:
+        train_npy_path = _resolve_safe_cache_path(f"{chan_id}_train.npy")
+        test_npy_path = _resolve_safe_cache_path(f"{chan_id}_test.npy")
+        labels_csv_path = _resolve_safe_cache_path("labeled_anomalies.csv")
 
-    train_df, feature_cols = validate_and_clean_dataframe(train_raw)
-    test_df, _ = validate_and_clean_dataframe(test_raw)
+        urllib.request.urlretrieve(f"{BASE_TELEMANOM_URL}/train/{chan_id}.npy", train_npy_path)
+        urllib.request.urlretrieve(f"{BASE_TELEMANOM_URL}/test/{chan_id}.npy", test_npy_path)
+        if not os.path.exists(labels_csv_path):
+            urllib.request.urlretrieve(LABELS_URL, labels_csv_path)
 
-    spacecraft = str(manifest.get("spacecraft", "Synthetic Fallback" if is_synthetic else "Unknown"))
-    anomaly_sequences = list(manifest.get("anomaly_sequences", []))
-    anomaly_classes = list(manifest.get("anomaly_classes", []))
+        train_arr = np.load(train_npy_path)
+        test_arr = np.load(test_npy_path)
+        train_series = train_arr[:, 0] if train_arr.ndim > 1 else train_arr
+        test_series = test_arr[:, 0] if test_arr.ndim > 1 else test_arr
 
-    if not is_synthetic:
-        try:
-            labels_df = load_labels_metadata()
-            chan_meta = labels_df[labels_df["chan_id"] == chan_id]
-            if not chan_meta.empty:
-                row = chan_meta.iloc[0]
-                spacecraft = str(row["spacecraft"])
-                try:
-                    val_seq = row["anomaly_sequences"]
-                    anomaly_sequences = ast.literal_eval(str(val_seq)) if pd.notna(val_seq) else []
-                except (ValueError, SyntaxError):
-                    anomaly_sequences = []
-                if "class" in row and pd.notna(row["class"]):
-                    try:
-                        anomaly_classes = ast.literal_eval(str(row["class"]))
-                    except (ValueError, SyntaxError):
-                        anomaly_classes = []
-        except Exception:
-            pass
+        labels_df = pd.read_csv(labels_csv_path)
+        row = labels_df[labels_df["chan_id"] == chan_id]
+        sequences = ast.literal_eval(row.iloc[0]["anomaly_sequences"]) if not row.empty else []
 
-    test_df["ground_truth"] = 0
-    test_df["sequence_id"] = -1
+        gt = np.zeros(len(test_series), dtype=int)
+        for start, end in sequences:
+            gt[int(start) : int(end) + 1] = 1
 
-    valid_sequences = []
-    test_min, test_max = int(test_df["timestep"].min()), int(test_df["timestep"].max())
-    for idx, seq in enumerate(anomaly_sequences):
-        start_step, end_step = int(seq[0]), int(seq[1])
-        if end_step >= test_min and start_step <= test_max:
-            valid_sequences.append([start_step, end_step])
-            mask = (test_df["timestep"] >= start_step) & (test_df["timestep"] <= end_step)
-            test_df.loc[mask, "ground_truth"] = 1
-            test_df.loc[mask, "sequence_id"] = idx
+        train_df = pd.DataFrame({"timestep": np.arange(len(train_series)), "value": train_series})
+        test_df = pd.DataFrame({"timestep": np.arange(len(test_series)), "value": test_series, "ground_truth": gt})
+        is_synthetic = False
+    except Exception:
+        train_df, test_df, sequences = _generate_synthetic_channel(chan_id)
+        is_synthetic = True
+
+    train_df.to_parquet(train_path, index=False)
+    test_df.to_parquet(test_path, index=False)
+    with open(seq_path, "w", encoding="utf-8") as f:
+        json.dump(sequences, f)
+    _write_provenance(chan_id, is_synthetic=is_synthetic, spacecraft=spacecraft)
 
     return {
-        "chan_id": chan_id,
+        "channel": chan_id,
         "spacecraft": spacecraft,
-        "source_type": "synthetic_demo" if is_synthetic else "public_benchmark",
-        "is_synthetic": is_synthetic,
         "train_df": train_df,
         "test_df": test_df,
-        "feature_cols": feature_cols,
-        "anomaly_sequences": valid_sequences,
-        "anomaly_classes": anomaly_classes,
+        "anomaly_sequences": sequences,
+        "feature_cols": ["value"],
+        "is_synthetic": is_synthetic,
     }
 
 
-def generate_simulated_health_telemetry(num_rows: int = 120) -> pd.DataFrame:
-    """Clearly labeled simulated spacecraft telemetry with battery/SoC, bus voltage, and temperature."""
-    rng = np.random.default_rng(108)
-    steps = np.arange(num_rows)
-    base_soc = np.linspace(78.0, 52.0, num_rows) + rng.normal(0.0, 0.25, num_rows)
-    bus_voltage = 28.4 - (78.0 - base_soc) * 0.09 + rng.normal(0.0, 0.08, num_rows)
-    temp_c = 22.0 + np.sin(steps / 14.0) * 2.0 + rng.normal(0.0, 0.3, num_rows)
-    ground_truth = np.zeros(num_rows, dtype=int)
+def generate_simulated_health_telemetry(n_rows: int = 120) -> pd.DataFrame:
+    rng = np.random.default_rng(42)
+    t = np.arange(n_rows)
+    battery = 92.0 - 0.12 * t + rng.normal(0, 0.25, n_rows)
+    bus_voltage = 28.4 - 0.01 * t + rng.normal(0, 0.08, n_rows)
+    temperature = 24.0 + 0.04 * t + rng.normal(0, 0.35, n_rows)
+    gt = np.zeros(n_rows, dtype=int)
 
-    # Inject sustained discharge + thermal excursion window near the tail
-    start_idx = max(10, num_rows - 22)
-    base_soc[start_idx:] -= np.linspace(1.5, 9.5, num_rows - start_idx)
-    bus_voltage[start_idx:] -= np.linspace(0.6, 2.4, num_rows - start_idx)
-    temp_c[start_idx:] += np.linspace(2.5, 7.8, num_rows - start_idx)
-    ground_truth[start_idx:] = 1
+    # Inject correlated power/thermal degradation near end of test window
+    fault_start = int(n_rows * 0.82)
+    fault_len = n_rows - fault_start
+    battery[fault_start:] -= np.linspace(1.5, 22.0, fault_len)
+    bus_voltage[fault_start:] -= np.linspace(0.6, 4.8, fault_len)
+    temperature[fault_start:] += np.linspace(1.2, 14.5, fault_len)
+    gt[fault_start:] = 1
 
     return pd.DataFrame({
-        "timestep": steps,
-        "value": np.round(base_soc, 3),
-        "battery_pct": np.round(np.clip(base_soc, 5.0, 100.0), 3),
+        "timestep": t,
+        "value": np.round(battery, 3),
+        "battery_pct": np.round(np.clip(battery, 5.0, 100.0), 3),
         "bus_voltage_v": np.round(bus_voltage, 3),
-        "temperature_c": np.round(temp_c, 3),
-        "ground_truth": ground_truth,
+        "temperature_c": np.round(temperature, 3),
+        "ground_truth": gt,
     })
-
-
-def classify_anomaly_pattern(series: pd.Series, idx: int, window: int = 8) -> tuple[str, str]:
-    """Prototype pattern classifier: sudden spike, gradual drift, sustained shift, or unusual variance."""
-    vals = series.to_numpy(dtype=float)
-    if len(vals) < 4:
-        return "Prototype Unclassified", "Series too short for multi-step pattern analysis."
-
-    start = max(0, idx - window)
-    prev_start = max(0, start - window)
-    win_slice = vals[start : idx + 1]
-    prev_slice = vals[prev_start:start] if start > prev_start else vals[: max(1, idx)]
-
-    curr_val = float(vals[idx])
-    prev_val = float(vals[idx - 1]) if idx > 0 else curr_val
-    step_jump = abs(curr_val - prev_val)
-    win_std = float(np.std(win_slice)) if len(win_slice) > 1 else 0.0
-    prev_std = float(np.std(prev_slice)) + 1e-6 if len(prev_slice) > 1 else 1e-6
-    var_ratio = win_std / prev_std
-
-    if len(win_slice) >= 3:
-        x = np.arange(len(win_slice), dtype=float)
-        slope = float(np.polyfit(x, win_slice, 1)[0])
-    else:
-        slope = 0.0
-
-    win_mean_diff = abs(float(np.mean(win_slice)) - float(np.mean(prev_slice)))
-
-    if var_ratio >= 2.2 and step_jump < max(3.0 * prev_std, 1e-3):
-        return (
-            "Unusual Variance",
-            f"Rolling window std/baseline std ratio = {var_ratio:.2f}x over last {len(win_slice)} steps.",
-        )
-    if step_jump >= max(2.5 * win_std, 1.5 * win_mean_diff, 1e-3) and abs(slope) < abs(step_jump) * 0.4:
-        return (
-            "Sudden Spike",
-            f"Step-to-step delta = {step_jump:.3f} at index {idx} relative to local window std {win_std:.3f}.",
-        )
-    if abs(slope) >= 0.15 and win_mean_diff >= 0.35:
-        direction = "upward" if slope > 0 else "downward"
-        return (
-            "Gradual Drift",
-            f"Consistent {direction} trend (slope={slope:.3f}/step, window shift={win_mean_diff:.3f}).",
-        )
-    return (
-        "Sustained Shift",
-        f"Elevated/shifted local mean delta = {win_mean_diff:.3f} across recent window (slope={slope:.3f}/step).",
-    )
-
-
-def build_multi_channel_summary(test_df: pd.DataFrame, z_matrix: pd.DataFrame, anomaly_mask: pd.Series) -> dict:
-    """Computes channel contribution shares and pairwise correlation/co-occurrence evidence."""
-    cols = list(z_matrix.columns)
-    anom_z = z_matrix[anomaly_mask] if anomaly_mask.any() else z_matrix
-
-    mean_z = anom_z.mean(axis=0)
-    total_z = float(mean_z.sum()) + 1e-6
-    contributions = []
-    for col in mean_z.sort_values(ascending=False).index:
-        share_pct = round(float(mean_z[col] / total_z) * 100.0, 1)
-        contributions.append({
-            "channel": col,
-            "mean_abs_z": round(float(mean_z[col]), 2),
-            "contribution_pct": share_pct,
-        })
-
-    co_occurring_pairs = []
-    if len(cols) >= 2:
-        corr = test_df[cols].corr().fillna(0.0)
-        for i in range(len(cols)):
-            for j in range(i + 1, len(cols)):
-                r_val = float(corr.iloc[i, j])
-                if abs(r_val) >= 0.5:
-                    co_occurring_pairs.append({
-                        "channels": [cols[i], cols[j]],
-                        "correlation": round(r_val, 3),
-                    })
-        co_occurring_pairs.sort(key=lambda item: abs(item["correlation"]), reverse=True)
-
-    is_multi_channel = len(cols) > 1
-    note = (
-        "Multi-channel contribution and correlation computed across telemetry columns (prototype statistical evidence)."
-        if is_multi_channel
-        else "Single primary telemetry channel present; multi-channel cross-correlation not applicable."
-    )
-    return {
-        "is_multi_channel": is_multi_channel,
-        "channel_count": len(cols),
-        "top_contributors": contributions[:5],
-        "correlated_pairs": co_occurring_pairs[:5],
-        "caveat": note,
-    }
 
 
 def _preprocess_train_test_features(
     train_df: pd.DataFrame,
     test_df: pd.DataFrame,
     feature_cols: list[str],
-    primary_col: str,
-    rolling_window: int,
-) -> tuple[np.ndarray, np.ndarray, pd.Series]:
+) -> tuple[np.ndarray, np.ndarray, RobustScaler]:
+    """Single leak-free scaling path: fit RobustScaler on training rows only."""
     scaler = RobustScaler()
-    X_train_scaled = scaler.fit_transform(train_df[feature_cols])
-    X_test_scaled = scaler.transform(test_df[feature_cols])
+    X_train = scaler.fit_transform(train_df[feature_cols].to_numpy(dtype=float))
+    X_test = scaler.transform(test_df[feature_cols].to_numpy(dtype=float))
+    return X_train, X_test, scaler
 
-    test_baseline = (
-        test_df[primary_col]
-        .rolling(window=rolling_window, min_periods=1)
-        .median()
+
+def _classify_window_pattern(window_vals: np.ndarray, baseline_std: float) -> tuple[str, str]:
+    if len(window_vals) < 3:
+        return "Unusual Variance", "Short window sample."
+
+    diffs = np.abs(np.diff(window_vals))
+    max_jump = float(np.max(diffs))
+    median_jump = float(np.median(diffs)) + 1e-6
+    x = np.arange(len(window_vals), dtype=float)
+    slope = float(np.polyfit(x, window_vals, 1)[0])
+    window_shift = float(np.mean(window_vals[-3:]) - np.mean(window_vals[:3]))
+    std_ratio = float(np.std(window_vals)) / (baseline_std + 1e-6)
+
+    if max_jump > max(4.0 * median_jump, 2.5 * (baseline_std + 1e-6)):
+        return (
+            "Sudden Spike",
+            f"Single-step jump ({max_jump:.3f}) exceeded {max_jump / median_jump:.1f}x median step change.",
+        )
+    if abs(slope) > 0.15 * (baseline_std + 1e-6) and abs(window_shift) > 1.2 * (baseline_std + 1e-6):
+        return (
+            "Gradual Drift",
+            f"Consistent directional trend (slope={slope:.3f}/step, window shift={window_shift:.3f}).",
+        )
+    if abs(window_shift) > 1.5 * (baseline_std + 1e-6):
+        return (
+            "Sustained Shift",
+            f"Persistent level offset (window shift={window_shift:.3f}) relative to baseline dispersion.",
+        )
+    return (
+        "Unusual Variance",
+        f"Rolling window std/baseline std ratio = {std_ratio:.2f}x over last {len(window_vals)} steps.",
     )
-    return X_train_scaled, X_test_scaled, test_baseline
+
+
+def _compute_multi_channel_summary(
+    train_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+    feature_cols: list[str],
+    pred_flags: np.ndarray,
+) -> dict:
+    is_multi = len(feature_cols) > 1
+    train_means = train_df[feature_cols].mean()
+    train_stds = train_df[feature_cols].std().replace(0, 1e-6).fillna(1e-6)
+
+    anom_mask = pred_flags == 1
+    target_df = test_df.loc[anom_mask, feature_cols] if np.any(anom_mask) else test_df[feature_cols]
+    abs_z = ((target_df - train_means) / train_stds).abs().mean()
+    total_z = float(abs_z.sum()) + 1e-9
+
+    contributors = []
+    for col in feature_cols:
+        z_val = float(abs_z.get(col, 0.0))
+        contributors.append({
+            "channel": col,
+            "mean_abs_z": round(z_val, 2),
+            "contribution_pct": round((z_val / total_z) * 100.0, 1),
+        })
+    contributors.sort(key=lambda item: item["mean_abs_z"], reverse=True)
+
+    correlated_pairs = []
+    if is_multi and len(test_df) >= 5:
+        corr_mat = test_df[feature_cols].corr().fillna(0.0)
+        for i in range(len(feature_cols)):
+            for j in range(i + 1, len(feature_cols)):
+                r_val = float(corr_mat.iloc[i, j])
+                if abs(r_val) >= 0.65:
+                    correlated_pairs.append({
+                        "channels": [feature_cols[i], feature_cols[j]],
+                        "correlation": round(r_val, 3),
+                    })
+
+    return {
+        "is_multi_channel": is_multi,
+        "channel_count": len(feature_cols),
+        "top_contributors": contributors,
+        "correlated_pairs": correlated_pairs,
+        "caveat": (
+            "Multi-channel contribution and correlation computed across telemetry columns (prototype statistical evidence)."
+            if is_multi
+            else "Single-channel input: cross-channel correlation is unavailable."
+        ),
+    }
 
 
 def run_detectors(
@@ -335,180 +301,149 @@ def run_detectors(
     test_df: pd.DataFrame,
     feature_cols: list[str],
     detector_type: str = "Isolation Forest (Unsupervised ML)",
-    threshold_pct: float = 3.0,
-    rolling_window: int = 30,
+    threshold_pct: float = 1.0,
 ) -> pd.DataFrame:
-    train_clean = train_df.reset_index(drop=True).copy()
-    test_out = test_df.reset_index(drop=True).copy()
-    primary_col = "value" if "value" in feature_cols else feature_cols[0]
+    if detector_type not in ALLOWED_DETECTORS:
+        raise ValueError(f"Unsupported detector_type '{detector_type}'. Allowed: {sorted(ALLOWED_DETECTORS)}")
 
-    X_train, X_test, baseline_series = _preprocess_train_test_features(
-        train_clean, test_out, feature_cols, primary_col, rolling_window
-    )
-    test_out["baseline_value"] = baseline_series.values
+    X_train, X_test, _ = _preprocess_train_test_features(train_df, test_df, feature_cols)
+    out_df = test_df.copy().reset_index(drop=True)
 
-    if detector_type == "Rolling Robust Baseline (Statistical)":
-        train_rolling_med = train_clean[primary_col].rolling(window=rolling_window, min_periods=1).median()
-        train_resid = np.abs(train_clean[primary_col] - train_rolling_med)
-        mad = float(np.median(train_resid)) + 1e-6
+    primary_col = "value" if "value" in out_df.columns else feature_cols[0]
+    train_primary = pd.to_numeric(train_df[primary_col], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    test_primary = pd.to_numeric(out_df[primary_col], errors="coerce").fillna(0.0).to_numpy(dtype=float)
 
-        cal_scores = (train_resid / mad).to_numpy(dtype=float)
-        dynamic_threshold = float(np.percentile(cal_scores, 100.0 - threshold_pct))
+    train_med = float(np.median(train_primary))
+    train_mad = float(np.median(np.abs(train_primary - train_med))) * 1.4826 + 1e-6
 
-        test_resid = np.abs(test_out[primary_col] - test_out["baseline_value"])
-        test_scores = (test_resid / mad).to_numpy(dtype=float)
+    # Causal rolling baseline using past test observations seeded by training median
+    rolling_baseline = np.empty_like(test_primary)
+    for i in range(len(test_primary)):
+        if i == 0:
+            rolling_baseline[i] = train_med
+        else:
+            start = max(0, i - 12)
+            rolling_baseline[i] = float(np.median(test_primary[start:i]))
 
-        test_out["Anomaly_Score"] = np.round(test_scores, 4)
-        test_out["Predicted_Anomaly"] = (test_scores > dynamic_threshold).astype(int)
-        test_out["Threshold_Used"] = round(dynamic_threshold, 4)
+    if detector_type == "Rolling Robust Baseline":
+        train_scores = np.abs(train_primary - train_med) / train_mad
+        test_scores = np.abs(test_primary - rolling_baseline) / train_mad
+        calib_thresh = float(np.percentile(train_scores, 100.0 - threshold_pct))
     else:
-        split_idx = max(5, int(len(X_train) * 0.85))
-        X_fit, X_val = X_train[:split_idx], X_train[split_idx:]
-        if len(X_val) == 0:
-            X_val = X_fit
-
-        contamination_rate = max(0.01, min(0.25, threshold_pct / 100.0))
+        contamination = min(0.25, max(0.005, threshold_pct / 100.0))
         model = IsolationForest(
-            n_estimators=200,
+            n_estimators=150,
+            contamination=contamination,
             random_state=42,
-            contamination=contamination_rate,
         )
-        model.fit(X_fit)
+        model.fit(X_train)
+        train_scores = -model.score_samples(X_train)
+        test_scores = -model.score_samples(X_test)
+        calib_thresh = float(np.percentile(train_scores, 100.0 - threshold_pct))
 
-        val_raw_scores = model.decision_function(X_val)
-        dynamic_threshold = float(np.percentile(val_raw_scores, threshold_pct))
-        cal_scores = (-val_raw_scores).astype(float)
+    pred_flags = (test_scores > calib_thresh).astype(int)
+    high_thresh = float(np.percentile(train_scores, 99.8)) if len(train_scores) > 0 else calib_thresh * 1.25
 
-        test_raw_scores = model.decision_function(X_test)
-        test_out["Anomaly_Score"] = np.round(-test_raw_scores, 4)
-        test_out["Predicted_Anomaly"] = (test_raw_scores < dynamic_threshold).astype(int)
-        test_out["Threshold_Used"] = round(-dynamic_threshold, 4)
+    train_means = train_df[feature_cols].mean()
+    train_stds = train_df[feature_cols].std().replace(0, 1e-6).fillna(1e-6)
 
-    # Causal trailing smoothing (no future look-ahead)
-    test_out["Predicted_Anomaly"] = (
-        test_out["Predicted_Anomaly"]
-        .rolling(window=3, min_periods=1, center=False)
-        .max()
-        .fillna(0)
-        .astype(int)
-    )
-
-    high_thresh = float(np.percentile(cal_scores, 99.5))
-    med_thresh = float(np.percentile(cal_scores, 98.0))
-
-    def assign_severity(row):
-        if row["Predicted_Anomaly"] == 0:
-            return "Nominal"
-        if row["Anomaly_Score"] >= high_thresh:
-            return "High"
-        if row["Anomaly_Score"] >= med_thresh:
-            return "Medium"
-        return "Low"
-
-    test_out["Severity"] = test_out.apply(assign_severity, axis=1)
-
-    train_means = train_clean[feature_cols].mean()
-    train_stds = train_clean[feature_cols].std().replace(0, 1e-6)
-    z_matrix = ((test_out[feature_cols] - train_means) / train_stds).abs()
-
-    test_out["Primary_Z_Score"] = np.round(z_matrix[primary_col], 2)
-    test_out["Top_Correlated_Feature"] = z_matrix.idxmax(axis=1)
-
-    patterns, pattern_evidences = [], []
-    hypotheses, evidences, actions = [], [], []
-
-    for i in test_out.index:
-        if test_out.loc[i, "Predicted_Anomaly"] == 0:
+    severities, patterns, pat_evidences, sup_evidences, hypotheses, actions = [], [], [], [], [], []
+    for i in range(len(out_df)):
+        score = float(test_scores[i])
+        if pred_flags[i] == 0:
+            severities.append("Nominal")
             patterns.append("Nominal")
-            pattern_evidences.append("Within calibrated nominal envelope.")
-            hypotheses.append("Nominal baseline behavior.")
-            evidences.append("None")
-            actions.append("No operational action required.")
+            pat_evidences.append("")
+            sup_evidences.append("")
+            hypotheses.append("")
+            actions.append("")
             continue
 
-        pat_label, pat_ev = classify_anomaly_pattern(test_out[primary_col], i)
+        sev = "High" if score >= max(high_thresh, calib_thresh * 1.15) else "Medium"
+        win_start = max(0, i - 8)
+        pat_label, pat_ev = _classify_window_pattern(test_primary[win_start : i + 1], train_mad)
+
+        row_z = ((out_df.loc[i, feature_cols] - train_means) / train_stds).abs().sort_values(ascending=False)
+        top_sig_str = ", ".join(f"{col} (|Z|={val:.1f})" for col, val in row_z.head(3).items())
+
+        severities.append(sev)
         patterns.append(pat_label)
-        pattern_evidences.append(pat_ev)
-
-        row_z = z_matrix.loc[i]
-        elevated = row_z[row_z > 1.5].sort_values(ascending=False)
-        top_signals = [f"{col} (|Z|={val:.1f})" for col, val in elevated.head(3).items()]
-        evidence_str = ", ".join(top_signals) if top_signals else f"{primary_col} deviation"
-
-        hyp_str = (
+        pat_evidences.append(f"Pattern: {pat_ev}")
+        sup_evidences.append(f"Signals: {top_sig_str}")
+        hypotheses.append(
             f"HYPOTHESIS ({pat_label}): Signal change in ({primary_col}) [{pat_ev}] "
-            f"with correlated deviations across [{evidence_str}]."
+            f"with correlated deviations across [{top_sig_str}]."
         )
-        triage_note = "HUMAN REVIEW REQUIRED: Verify telemetry bounds against mission flight rules before operational intervention."
-        hypotheses.append(hyp_str)
-        evidences.append(evidence_str)
-        actions.append(triage_note)
+        actions.append("HUMAN REVIEW REQUIRED: Verify telemetry bounds and subsystem state before intervention.")
 
-    test_out["Anomaly_Pattern"] = patterns
-    test_out["Pattern_Evidence"] = pattern_evidences
-    test_out["Hypothesis"] = hypotheses
-    test_out["Supporting_Evidence"] = evidences
-    test_out["Triage_Action"] = actions
-    test_out.attrs["multi_channel_summary"] = build_multi_channel_summary(
-        test_out, z_matrix, test_out["Predicted_Anomaly"] == 1
+    out_df["baseline_value"] = np.round(rolling_baseline, 4)
+    out_df["Anomaly_Score"] = np.round(test_scores, 4)
+    out_df["Predicted_Anomaly"] = pred_flags
+    out_df["Severity"] = severities
+    out_df["Anomaly_Pattern"] = patterns
+    out_df["Pattern_Evidence"] = pat_evidences
+    out_df["Supporting_Evidence"] = sup_evidences
+    out_df["Hypothesis"] = hypotheses
+    out_df["Triage_Action"] = actions
+
+    out_df.attrs["multi_channel_summary"] = _compute_multi_channel_summary(
+        train_df, out_df, feature_cols, pred_flags
     )
+    return out_df
 
-    return test_out
 
-
-def evaluate_predictions(test_df: pd.DataFrame, anomaly_sequences: list) -> dict:
-    if "ground_truth" not in test_df.columns:
+def evaluate_predictions(out_df: pd.DataFrame, anomaly_sequences: list) -> dict:
+    if "ground_truth" not in out_df.columns or out_df["ground_truth"].isna().all():
         return {
             "precision": None,
             "recall": None,
             "f1": None,
             "fpr": None,
-            "tp": None,
-            "fp": None,
-            "tn": None,
-            "fn": None,
-            "total_sequences": None,
             "detected_sequences": None,
+            "total_sequences": None,
             "mean_detection_delay": "N/A",
         }
 
-    y_true = test_df["ground_truth"].fillna(0).astype(int).values
-    y_pred = test_df["Predicted_Anomaly"].fillna(0).astype(int).values
+    y_true = out_df["ground_truth"].fillna(0).astype(int).to_numpy()
+    y_pred = out_df["Predicted_Anomaly"].fillna(0).astype(int).to_numpy()
+    steps = out_df["timestep"].to_numpy() if "timestep" in out_df.columns else np.arange(len(out_df))
 
-    precision = precision_score(y_true, y_pred, zero_division=0)
-    recall = recall_score(y_true, y_pred, zero_division=0)
-    f1 = f1_score(y_true, y_pred, zero_division=0)
+    tp = int(np.sum((y_true == 1) & (y_pred == 1)))
+    fp = int(np.sum((y_true == 0) & (y_pred == 1)))
+    fn = int(np.sum((y_true == 1) & (y_pred == 0)))
+    tn = int(np.sum((y_true == 0) & (y_pred == 0)))
 
-    cm = confusion_matrix(y_true, y_pred, labels=[0, 1])
-    tn, fp, fn, tp = cm.ravel()
-    fpr = fp / (fp + tn) if (fp + tn) > 0 else 0.0
+    precision = round((tp / (tp + fp)) * 100.0, 1) if (tp + fp) > 0 else 0.0
+    recall = round((tp / (tp + fn)) * 100.0, 1) if (tp + fn) > 0 else 0.0
+    f1 = round((2 * precision * recall) / (precision + recall), 1) if (precision + recall) > 0 else 0.0
+    fpr = round((fp / (fp + tn)) * 100.0, 1) if (fp + tn) > 0 else 0.0
 
+    caught = 0
     delays = []
-    detected_sequences = 0
-    for seq in anomaly_sequences:
-        start_step, end_step = int(seq[0]), int(seq[1])
-        seq_slice = test_df[(test_df["timestep"] >= start_step) & (test_df["timestep"] <= end_step)]
-        detected_rows = seq_slice[seq_slice["Predicted_Anomaly"] == 1]
-        if not detected_rows.empty:
-            detected_sequences += 1
-            first_detected_step = int(detected_rows["timestep"].iloc[0])
-            delays.append(first_detected_step - start_step)
+    for start_step, end_step in anomaly_sequences:
+        seq_mask = (steps >= start_step) & (steps <= end_step)
+        caught_steps = steps[seq_mask & (y_pred == 1)]
+        if len(caught_steps) > 0:
+            caught += 1
+            delays.append(int(caught_steps[0] - start_step))
 
-    mean_delay = float(np.mean(delays)) if delays else None
+    mean_delay = f"{round(float(np.mean(delays)), 1)} steps" if delays else "N/A"
 
     return {
-        "precision": round(float(precision), 4),
-        "recall": round(float(recall), 4),
-        "f1": round(float(f1), 4),
-        "fpr": round(float(fpr), 4),
-        "tp": int(tp),
-        "fp": int(fp),
-        "tn": int(tn),
-        "fn": int(fn),
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "fpr": fpr,
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "tn": tn,
+        "detected_sequences": caught,
         "total_sequences": len(anomaly_sequences),
-        "detected_sequences": detected_sequences,
-        "mean_detection_delay": round(mean_delay, 1) if mean_delay is not None else "N/A",
+        "mean_detection_delay": mean_delay,
     }
+
+
 def evaluate_benchmark_channels(
     channels: list[str],
     detector_type: str = "Isolation Forest (Unsupervised ML)",
@@ -518,43 +453,20 @@ def evaluate_benchmark_channels(
     for ch in channels:
         try:
             bundle = load_channel_data(ch)
-            train_df = bundle["train_df"]
-            test_df = bundle["test_df"]
-            sequences = bundle.get("anomaly_sequences", [])
-            feature_cols = [c for c in ["value"] if c in test_df.columns]
-            if not feature_cols:
-                feature_cols = [
-                    c for c in test_df.select_dtypes(include="number").columns
-                    if c not in {"timestep", "ground_truth"}
-                ]
             out_df = run_detectors(
-                train_df,
-                test_df,
-                feature_cols,
+                bundle["train_df"],
+                bundle["test_df"],
+                bundle["feature_cols"],
                 detector_type=detector_type,
                 threshold_pct=threshold_pct,
             )
-            has_gt = "ground_truth" in test_df.columns and test_df["ground_truth"].notna().any()
-            if has_gt:
-                eval_df = out_df.copy()
-                eval_df["ground_truth"] = test_df["ground_truth"].fillna(0).astype(int).values
-                metrics = evaluate_predictions(eval_df, sequences)
-            else:
-                metrics = {
-                    "precision": None,
-                    "recall": None,
-                    "f1": None,
-                    "false_positive_rate": None,
-                    "sequences_caught": 0,
-                    "total_sequences": len(sequences),
-                    "mean_detection_delay": "N/A",
-                }
+            metrics = evaluate_predictions(out_df, bundle.get("anomaly_sequences", []))
             summary_rows.append({
                 "channel": ch,
-                "source_type": bundle.get("source_type", "nasa_benchmark"),
+                "spacecraft": bundle["spacecraft"],
+                "source_type": "synthetic_demo" if bundle.get("is_synthetic") else "public_benchmark",
                 "is_synthetic": bool(bundle.get("is_synthetic", False)),
                 "flagged_count": int(out_df["Predicted_Anomaly"].sum()),
-                "has_ground_truth": bool(has_gt),
                 "metrics": metrics,
             })
         except Exception as exc:
