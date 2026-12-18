@@ -1,582 +1,310 @@
-import io
 import os
 import re
-import logging
-import pandas as pd
+import hmac
+from typing import Optional
+
 import numpy as np
-from fastapi import FastAPI, UploadFile, File, HTTPException, Query, Depends, Header
+import pandas as pd
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
 from telemanom_engine import (
-    ALLOWED_DETECTORS,
     BENCHMARK_CHANNELS,
-    SUBSYSTEM_KEYWORD_MAP,
-    evaluate_benchmark_channels,
-    evaluate_predictions,
-    generate_simulated_health_telemetry,
-    load_channel_data,
+    DATA_DIR,
+    ALLOWED_DETECTORS,
+    build_predictive_health,
+    compute_signal_integrity,
+    extract_triage_and_rca,
+    fit_and_apply_train_imputation,
+    inject_degraded_condition,
+    load_benchmark_channel,
     run_detectors,
+    validate_channel_id,
+    validate_detector_type,
 )
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
-logger = logging.getLogger("antellay-aegis")
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB streaming cap
+CHUNK_SIZE = 64 * 1024
+ALLOWED_CONDITIONS = {"nominal", "blackout_15", "rf_noise", "frozen_sensor"}
 
-app = FastAPI(
-    title="ANTELLAY AEGIS Telemetry API",
-    version="2.2.0",
-    description="Satellite telemetry anomaly detection, root-cause hypothesis generation, and predictive health API.",
-)
-
-ALLOWED_ORIGINS = os.getenv(
-    "ALLOWED_ORIGINS",
-    "http://localhost:3000,https://antellay-ui.vercel.app"
-).split(",")
+app = FastAPI(title="AEGIS Antellay Telemetry API", version="2.3.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[origin.strip() for origin in ALLOWED_ORIGINS],
-    allow_origin_regex=r"https://antellay-.*\.vercel\.app",
-    allow_credentials=True,
-    allow_methods=["GET", "POST"],
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
     allow_headers=["*"],
 )
 
-MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
-UPLOAD_CHUNK_SIZE = 65536  # 64 KB
-MIN_UPLOAD_ROWS = 30
-MIN_TRAIN_ROWS = 18
-MIN_TEST_ROWS = 12
-CHANNEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
-AEGIS_API_KEY = os.getenv("AEGIS_API_KEY", "").strip()
+
+def verify_api_key(x_api_key: Optional[str] = Header(default=None, alias="X-API-Key")) -> None:
+    expected = os.getenv("AEGIS_API_KEY", "").strip()
+    if not expected:
+        return
+    if not x_api_key or not hmac.compare_digest(x_api_key.strip(), expected):
+        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
 
 
-def verify_api_key(x_api_key: str | None = Header(default=None)):
-    """Enforce X-API-Key authentication when AEGIS_API_KEY is configured."""
-    if AEGIS_API_KEY and x_api_key != AEGIS_API_KEY:
-        raise HTTPException(
-            status_code=401,
-            detail="Unauthorized: missing or invalid X-API-Key header.",
-        )
-
-
-def validate_channel_id(channel: str) -> str:
-    clean = (channel or "").strip()
-    if not CHANNEL_ID_PATTERN.match(clean) or clean not in BENCHMARK_CHANNELS:
+def _validate_condition(condition: str) -> str:
+    cond = (condition or "nominal").strip().lower()
+    if cond not in ALLOWED_CONDITIONS:
         raise HTTPException(
             status_code=400,
-            detail=f"Invalid channel ID '{channel}'. Allowed channels: {sorted(BENCHMARK_CHANNELS)}",
+            detail=f"Invalid condition '{condition}'. Allowed: {sorted(ALLOWED_CONDITIONS)}",
         )
-    return clean
+    return cond
 
 
-def validate_detector_type(detector_type: str) -> str:
-    if detector_type not in ALLOWED_DETECTORS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported detector_type '{detector_type}'. Allowed detectors: {sorted(ALLOWED_DETECTORS)}",
-        )
-    return detector_type
+def _validate_channel_safe(channel: str) -> str:
+    if not re.match(r"^[A-Za-z0-9_-]{1,32}$", channel or ""):
+        raise HTTPException(status_code=400, detail="Invalid channel ID format")
+    try:
+        validated = validate_channel_id(channel)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    resolved_dir = os.path.realpath(DATA_DIR)
+    candidate = os.path.realpath(os.path.join(resolved_dir, f"{validated}.csv"))
+    if os.path.commonpath([resolved_dir, candidate]) != resolved_dir:
+        raise HTTPException(status_code=400, detail="Channel path escapes data directory")
+    return validated
 
 
-async def read_upload_with_limit(upload: UploadFile, max_bytes: int = MAX_FILE_SIZE_BYTES) -> bytes:
-    """Stream uploaded file in chunks and abort immediately if size exceeds max_bytes."""
+def _validate_detector_safe(detector_type: str) -> str:
+    try:
+        return validate_detector_type(detector_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+async def _read_upload_with_limit(file: UploadFile, max_bytes: int = MAX_UPLOAD_BYTES) -> bytes:
+    filename = (file.filename or "").lower()
+    if not (filename.endswith(".csv") or filename.endswith(".parquet")):
+        raise HTTPException(status_code=400, detail="Only .csv and .parquet files are supported")
+
     chunks = []
-    total_bytes = 0
+    total = 0
     while True:
-        chunk = await upload.read(UPLOAD_CHUNK_SIZE)
+        chunk = await file.read(CHUNK_SIZE)
         if not chunk:
             break
-        total_bytes += len(chunk)
-        if total_bytes > max_bytes:
-            raise HTTPException(
-                status_code=413,
-                detail=f"File exceeds {max_bytes // (1024 * 1024)} MB limit.",
-            )
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(status_code=413, detail="Uploaded file exceeds 10 MB limit")
         chunks.append(chunk)
     return b"".join(chunks)
 
 
-@app.get("/health")
-def health_check():
-    return {
-        "status": "healthy",
-        "service": "antellay-aegis-backend",
-        "version": "2.2.0",
-        "auth_enabled": bool(AEGIS_API_KEY),
-    }
+def _split_chronological(df: pd.DataFrame, train_ratio: float = 0.6) -> tuple[pd.DataFrame, pd.DataFrame]:
+    clean = df.copy().reset_index(drop=True)
+    if "timestep" not in clean.columns:
+        clean["timestep"] = np.arange(len(clean))
+    if "value" not in clean.columns:
+        numeric_cols = [c for c in clean.select_dtypes(include=[np.number]).columns if c != "timestep"]
+        if not numeric_cols:
+            raise HTTPException(status_code=400, detail="Telemetry file has no numeric value column")
+        clean["value"] = clean[numeric_cols[0]].astype(float)
+    split_idx = max(10, min(len(clean) - 5, int(len(clean) * train_ratio)))
+    return clean.iloc[:split_idx].copy(), clean.iloc[split_idx:].copy()
 
 
-@app.get("/channels", dependencies=[Depends(verify_api_key)])
-def list_channels():
-    return {"channels": BENCHMARK_CHANNELS}
+def _format_response(
+    source_label: str,
+    source_type: str,
+    disclosure: str,
+    is_simulated: bool,
+    train_df: pd.DataFrame,
+    test_df_raw: pd.DataFrame,
+    detector_type: str,
+    threshold_pct: float,
+    condition: str,
+    full_df: Optional[pd.DataFrame] = None,
+) -> dict:
+    signal_integrity = compute_signal_integrity(
+        raw_test_df=test_df_raw,
+        train_df=train_df,
+        value_col="value",
+        condition=condition,
+    )
+    train_imp, test_imp = fit_and_apply_train_imputation(train_df, test_df_raw)
 
-
-@app.get("/benchmark-summary", dependencies=[Depends(verify_api_key)])
-def benchmark_summary(
-    channels: str = Query(default="P-1,S-1,E-1,T-1"),
-    detector_type: str = Query(default="Isolation Forest (Unsupervised ML)"),
-    threshold_pct: float = Query(default=2.0, ge=0.5, le=10.0),
-):
-    validate_detector_type(detector_type)
-    raw_list = [c.strip() for c in channels.split(",") if c.strip()]
-    if not raw_list:
-        raise HTTPException(status_code=400, detail="Provide at least one benchmark channel ID.")
-    channel_list = [validate_channel_id(c) for c in raw_list]
-
-    results = evaluate_benchmark_channels(
-        channels=channel_list,
+    preds_df, metrics = run_detectors(
+        train_df=train_imp,
+        test_df=test_imp,
         detector_type=detector_type,
         threshold_pct=threshold_pct,
     )
-    return {
-        "status": "success",
-        "detector_type": detector_type,
-        "threshold_pct": threshold_pct,
-        "evaluation_method": (
-            "Held-out Telemanom test split; pointwise precision/recall/F1/FPR + sequence catch rate & detection delay"
-        ),
-        "results": results,
-    }
 
-
-def prepare_dataframe_for_split(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
-    if df is None or df.empty:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-
-    df = df.dropna(how="all").dropna(axis=1, how="all")
-    if df.empty:
-        raise HTTPException(status_code=400, detail="No valid data found after removing empty rows/columns.")
-
-    if "timestep" in df.columns:
-        df = df.drop_duplicates(subset=["timestep"]).sort_values("timestep").reset_index(drop=True)
-    elif "timestamp" in df.columns:
-        df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-        df["timestep"] = range(len(df))
-    else:
-        df["timestep"] = range(len(df))
-
-    if len(df) < MIN_UPLOAD_ROWS:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"Insufficient rows for leak-free train/test split: got {len(df)} valid rows, "
-                f"minimum required is {MIN_UPLOAD_ROWS}."
-            ),
-        )
-
-    if "Ground_Truth" in df.columns and "ground_truth" not in df.columns:
-        df["ground_truth"] = df["Ground_Truth"]
-
-    numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
-    reserved_cols = {"timestep", "Predicted_Anomaly", "Anomaly_Score", "ground_truth", "Ground_Truth"}
-    feature_cols = [c for c in numeric_cols if c not in reserved_cols]
-    if not feature_cols:
-        raise HTTPException(status_code=400, detail="File must contain at least one numeric telemetry column.")
-
-    return df, feature_cols
-
-
-def fit_and_apply_train_imputation(
-    train_df: pd.DataFrame,
-    test_df: pd.DataFrame,
-    feature_cols: list[str],
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Strictly causal imputation: forward-fill past observations only, then impute remaining NaNs with train medians."""
-    train_out = train_df.copy()
-    test_out = test_df.copy()
-
-    train_medians = train_out[feature_cols].median(numeric_only=True).fillna(0.0)
-    train_out[feature_cols] = train_out[feature_cols].ffill().fillna(train_medians).fillna(0.0)
-    test_out[feature_cols] = test_out[feature_cols].ffill().fillna(train_medians).fillna(0.0)
-
-    if "value" not in train_out.columns:
-        primary_col = feature_cols[0]
-        train_out["value"] = train_out[primary_col]
-        test_out["value"] = test_out[primary_col]
-    else:
-        val_fallback = float(train_medians.get("value", 0.0))
-        train_out["value"] = train_out["value"].ffill().fillna(val_fallback)
-        test_out["value"] = test_out["value"].ffill().fillna(val_fallback)
-
-    return train_out, test_out
-
-
-def build_predictive_health(df: pd.DataFrame, is_simulated: bool = False) -> dict:
-    lower_map = {c.lower(): c for c in df.columns}
-    battery_col = next(
-        (lower_map[k] for k in ["battery_pct", "battery", "soc", "state_of_charge"] if k in lower_map),
-        None,
+    window_df = preds_df.tail(200).copy()
+    triage_log, root_cause, multi_channel = extract_triage_and_rca(
+        preds_df=preds_df,
+        full_df=full_df if full_df is not None else pd.concat([train_imp, test_imp], ignore_index=True),
+    )
+    predictive_health = build_predictive_health(
+        test_df=test_imp,
+        preds_df=preds_df,
     )
 
-    if not battery_col:
-        return {
-            "available": False,
-            "is_simulated": is_simulated,
-            "battery_level": "N/A",
-            "time_to_critical": "N/A",
-            "risk_level": "N/A",
-            "limitation": "Battery/SoC telemetry column not present in this dataset.",
+    predictions = [
+        {
+            "timestep": int(row["timestep"]),
+            "value": float(row["value"]),
+            "baseline_value": float(row.get("baseline_value", row["value"])),
+            "Anomaly_Score": float(row.get("Anomaly_Score", 0.0)),
+            "Predicted_Anomaly": int(row.get("Predicted_Anomaly", 0)),
+            "Severity": str(row.get("Severity", "Nominal")),
         }
-
-    series = pd.to_numeric(df[battery_col], errors="coerce").dropna()
-    if series.empty:
-        return {
-            "available": False,
-            "is_simulated": is_simulated,
-            "battery_level": "N/A",
-            "time_to_critical": "N/A",
-            "risk_level": "N/A",
-            "limitation": f"Column '{battery_col}' has only missing/non-numeric entries.",
-        }
-
-    current_val = float(series.iloc[-1])
-    if len(series) < 10:
-        return {
-            "available": True,
-            "is_simulated": is_simulated,
-            "battery_level": f"{current_val:.1f}%",
-            "time_to_critical": "N/A (Short Series)",
-            "risk_level": "INSUFFICIENT DATA",
-            "limitation": "Requires at least 10 valid samples for OLS trend estimate; human review required.",
-        }
-
-    window = series.iloc[-20:].to_numpy(dtype=float)
-    x_idx = np.arange(len(window), dtype=float)
-    slope, intercept = np.polyfit(x_idx, window, 1)
-    slope = float(slope)
-    residuals = window - (slope * x_idx + intercept)
-    residual_std = float(np.std(residuals))
-    noise_std = float(np.std(np.diff(window)))
-
-    if abs(slope) <= 0.02 and noise_std <= 0.05:
-        ttc = "Steady / Constant"
-        risk = "HIGH RISK" if current_val < 40.0 else "LOW RISK"
-    elif slope > 0.02:
-        ttc = "Charging / Increasing"
-        risk = "LOW RISK"
-    elif current_val <= 40.0:
-        ttc = "0 steps (Below 40% critical floor)"
-        risk = "HIGH RISK"
-    else:
-        steps_to_40 = max(1, int(np.ceil((current_val - 40.0) / abs(slope))))
-        ttc = f"~ {steps_to_40} steps"
-        risk = "HIGH RISK" if steps_to_40 < 20 else "MODERATE"
-
-    noise_note = f" High trend dispersion (residual std={residual_std:.2f})." if residual_std > 1.5 else ""
-    sim_note = " Simulated telemetry values/estimates; not live spacecraft data." if is_simulated else ""
+        for _, row in window_df.iterrows()
+    ]
 
     return {
-        "available": True,
-        "is_simulated": is_simulated,
-        "battery_level": f"{current_val:.1f}%",
-        "time_to_critical": ttc,
-        "risk_level": risk,
-        "limitation": (
-            f"OLS linear trend over {len(window)} samples (slope={slope:.3f}/step; prototype estimate requiring human review)."
-            f"{noise_note}{sim_note}"
-        ),
+        "data_source": {
+            "label": source_label,
+            "type": source_type,
+            "disclosure": disclosure,
+            "is_live": False,
+            "is_simulated": is_simulated,
+        },
+        "metrics": metrics,
+        "predictions": predictions,
+        "triage_log": triage_log,
+        "root_cause": root_cause,
+        "multi_channel": multi_channel,
+        "predictive_health": predictive_health,
+        "signal_integrity": signal_integrity,
     }
 
 
-def extract_triage_and_rca(out_df: pd.DataFrame, df: pd.DataFrame) -> tuple[dict, list]:
-    anomalies = out_df[out_df["Predicted_Anomaly"] == 1]
-    lower_cols = [c.lower() for c in df.columns]
-
-    mc_summary = out_df.attrs.get("multi_channel_summary", {})
-    z_lookup = {
-        item["channel"]: float(item.get("mean_abs_z", 0.0))
-        for item in mc_summary.get("top_contributors", [])
-    }
-
-    matched_subsystems = []
-    for subsystem, keywords in SUBSYSTEM_KEYWORD_MAP.items():
-        matching_cols = [c for c in df.columns if any(kw in c.lower() for kw in keywords)]
-        if matching_cols:
-            # Weight subsystem score by statistical deviation magnitude (|Z|) + channel coverage
-            z_evidence = sum(z_lookup.get(c, 0.0) for c in matching_cols)
-            combined_score = round(z_evidence + len(matching_cols), 2)
-            matched_subsystems.append({
-                "subsystem": subsystem,
-                "supporting_channels": matching_cols,
-                "score": combined_score,
-                "z_evidence_sum": round(z_evidence, 2),
-                "uncertainty": (
-                    "Moderate — statistical |Z| deviation + domain channel mapping (prototype hypothesis)"
-                    if z_evidence > 0
-                    else "High — metadata mapping only without anomalous channel |Z| elevation"
-                ),
-            })
-
-    matched_subsystems.sort(key=lambda item: item["score"], reverse=True)
-
-    if not matched_subsystems:
-        has_generic_val = any(k in lower_cols for k in ["value"])
-        ranked_hypotheses = [{
-            "subsystem": "Anonymized / Insufficient Subsystem Metadata",
-            "supporting_channels": ["value"] if has_generic_val else list(df.columns[:3]),
-            "score": 0,
-            "z_evidence_sum": 0.0,
-            "uncertainty": "High — dimensionless/anonymized telemetry lacks physical subsystem tags",
-        }]
-        primary_suspect = "Anonymized / Insufficient Subsystem Metadata"
-    else:
-        ranked_hypotheses = matched_subsystems
-        primary_suspect = ranked_hypotheses[0]["subsystem"]
-
-    if anomalies.empty:
-        return (
-            {
-                "status": "nominal",
-                "is_hypothesis": True,
-                "disclaimer": "AI/statistical hypothesis requiring human engineering review — not a confirmed fault.",
-                "primary_suspect": "None detected",
-                "ranked_hypotheses": ranked_hypotheses,
-                "evidence": ["No anomalous intervals exceeded the calibrated threshold."],
-                "triage_action": "Continue nominal monitoring.",
-            },
-            [],
-        )
-
-    latest_anom = anomalies.iloc[-1]
-    triage_cols = [
-        c for c in [
-            "timestep", "value", "baseline_value", "Anomaly_Score", "Severity",
-            "Anomaly_Pattern", "Pattern_Evidence", "Supporting_Evidence",
-            "Hypothesis", "Triage_Action", "ground_truth"
-        ]
-        if c in anomalies.columns
-    ]
-    triage_log = anomalies[triage_cols].tail(15).to_dict(orient="records")
-
-    root_cause = {
-        "status": "hypothesis",
-        "is_hypothesis": True,
-        "disclaimer": "AI/statistical hypothesis requiring human engineering review — not a confirmed fault.",
-        "primary_suspect": primary_suspect,
-        "ranked_hypotheses": ranked_hypotheses,
-        "evidence": [
-            str(latest_anom.get("Pattern_Evidence", "Window pattern evidence recorded.")),
-            str(latest_anom.get("Supporting_Evidence", "Statistical deviation detected.")),
-            str(latest_anom.get("Hypothesis", "Correlated channel anomaly hypothesis.")),
-        ],
-        "triage_action": str(latest_anom.get("Triage_Action", "Human review required before action.")),
-    }
-    return root_cause, triage_log
+@app.get("/health")
+def health_check() -> dict:
+    return {"status": "ok", "version": "2.3.0"}
 
 
 @app.get("/run-inference", dependencies=[Depends(verify_api_key)])
-def analyze_benchmark(
-    channel: str = Query(default="P-1"),
-    detector_type: str = Query(default="Isolation Forest (Unsupervised ML)"),
-    threshold_pct: float = Query(default=1.0, ge=0.5, le=10.0),
-):
-    channel = validate_channel_id(channel)
-    detector_type = validate_detector_type(detector_type)
+def run_inference(
+    channel: str = Query("P-1"),
+    detector_type: str = Query("Isolation Forest (Unsupervised ML)"),
+    threshold_pct: float = Query(1.0, ge=0.1, le=25.0),
+    condition: str = Query("nominal"),
+) -> dict:
+    validated_channel = _validate_channel_safe(channel)
+    validated_detector = _validate_detector_safe(detector_type)
+    validated_condition = _validate_condition(condition)
 
-    try:
-        logger.info(f"Benchmark inference: channel={channel}, model={detector_type}, thresh={threshold_pct}")
-        bundle = load_channel_data(channel)
-        out_df = run_detectors(
-            bundle["train_df"],
-            bundle["test_df"],
-            bundle["feature_cols"],
-            detector_type=detector_type,
-            threshold_pct=threshold_pct,
-        )
-        metrics = evaluate_predictions(out_df, bundle["anomaly_sequences"])
-        root_cause, triage_log = extract_triage_and_rca(out_df, bundle["test_df"])
+    train_df, test_df, is_synthetic = load_benchmark_channel(validated_channel)
+    test_df_raw = inject_degraded_condition(test_df, condition=validated_condition, value_col="value")
 
-        pred_cols = [
-            c for c in [
-                "timestep", "value", "baseline_value", "Predicted_Anomaly",
-                "Anomaly_Score", "Severity", "Anomaly_Pattern", "ground_truth"
-            ]
-            if c in out_df.columns
-        ]
+    channel_meta = BENCHMARK_CHANNELS.get(validated_channel, validated_channel)
+    label = (
+        f"Synthetic Demo Data · Offline Fallback ({validated_channel})"
+        if is_synthetic
+        else f"NASA Benchmark · {channel_meta}"
+    )
+    disclosure = (
+        "Offline synthetic fallback telemetry with an injected anomaly. Not live spacecraft data."
+        if is_synthetic
+        else "Official NASA Telemanom benchmark channel evaluated with causal test imputation."
+    )
 
-        return {
-            "status": "success",
-            "data_source": {
-                "type": "synthetic_demo" if bundle.get("is_synthetic") else "public_benchmark",
-                "label": (
-                    f"Synthetic Demo Data · Offline Fallback ({channel})"
-                    if bundle.get("is_synthetic")
-                    else f"NASA Telemanom Public Benchmark ({bundle['spacecraft']} · {channel})"
-                ),
-                "is_live": False,
-                "is_simulated": bool(bundle.get("is_synthetic")),
-                "spacecraft": bundle["spacecraft"],
-                "channel": channel,
-                "disclosure": (
-                    "Offline synthetic fallback telemetry with an injected anomaly. Not live spacecraft data."
-                    if bundle.get("is_synthetic")
-                    else "Anonymized, dimensionless public benchmark telemetry. Not a live spacecraft feed."
-                ),
-            },
-            "metrics": metrics,
-            "multi_channel": out_df.attrs.get("multi_channel_summary", {}),
-            "predictions": out_df[pred_cols].tail(200).to_dict(orient="records"),
-            "root_cause": root_cause,
-            "triage_log": triage_log,
-            "predictive_health": build_predictive_health(
-                bundle["test_df"], is_simulated=bool(bundle.get("is_synthetic"))
-            ),
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("Benchmark inference failed")
-        raise HTTPException(status_code=500, detail=str(e))
+    return _format_response(
+        source_label=label,
+        source_type="synthetic_demo" if is_synthetic else "nasa_benchmark",
+        disclosure=disclosure,
+        is_simulated=is_synthetic,
+        train_df=train_df,
+        test_df_raw=test_df_raw,
+        detector_type=validated_detector,
+        threshold_pct=threshold_pct,
+        condition=validated_condition,
+    )
 
 
 @app.get("/simulated-health-demo", dependencies=[Depends(verify_api_key)])
-def run_simulated_health_demo(
-    detector_type: str = Query(default="Isolation Forest (Unsupervised ML)"),
-    threshold_pct: float = Query(default=2.0, ge=0.5, le=10.0),
-):
-    detector_type = validate_detector_type(detector_type)
+def simulated_health_demo(
+    detector_type: str = Query("Rolling Robust Baseline"),
+    threshold_pct: float = Query(1.0, ge=0.1, le=25.0),
+    condition: str = Query("nominal"),
+) -> dict:
+    validated_detector = _validate_detector_safe(detector_type)
+    validated_condition = _validate_condition(condition)
 
-    sim_df = generate_simulated_health_telemetry(120)
-    raw_df, feature_cols = prepare_dataframe_for_split(sim_df)
-    split_idx = int(len(raw_df) * 0.6)
-    split_idx = max(MIN_TRAIN_ROWS, min(split_idx, len(raw_df) - MIN_TEST_ROWS))
-    train_df, test_df = fit_and_apply_train_imputation(raw_df.iloc[:split_idx], raw_df.iloc[split_idx:], feature_cols)
+    rng = np.random.default_rng(7)
+    n = 400
+    t = np.arange(n)
+    soc = 88.0 - 0.03 * t + rng.normal(0, 0.25, size=n)
+    voltage = 28.2 - 0.004 * t + rng.normal(0, 0.05, size=n)
+    temperature = 22.0 + 0.015 * t + rng.normal(0, 0.2, size=n)
 
-    out_df = run_detectors(train_df, test_df, feature_cols, detector_type=detector_type, threshold_pct=threshold_pct)
-    out_df["ground_truth"] = test_df["ground_truth"].fillna(0).astype(int).values
-    gt_vals = test_df["ground_truth"].fillna(0).astype(int).to_numpy()
-    step_vals = test_df["timestep"].to_numpy()
-    sequences = []
-    start_step = None
+    # Inject gradual discharge / thermal fault in tail
+    soc[310:] -= np.linspace(1.5, 14.0, n - 310)
+    voltage[310:] -= np.linspace(0.4, 2.6, n - 310)
+    temperature[310:] += np.linspace(1.0, 9.5, n - 310)
 
-    for idx, flag in enumerate(gt_vals):
-        if flag == 1 and start_step is None:
-            start_step = int(step_vals[idx])
-        elif flag == 0 and start_step is not None:
-            sequences.append([start_step, int(step_vals[idx - 1])])
-            start_step = None
+    df = pd.DataFrame(
+        {
+            "timestep": t,
+            "value": soc,
+            "battery_pct": soc,
+            "voltage": voltage,
+            "temperature": temperature,
+        }
+    )
+    train_df, test_df = _split_chronological(df, train_ratio=0.6)
+    test_df_raw = inject_degraded_condition(test_df, condition=validated_condition, value_col="value")
 
-    if start_step is not None:
-        sequences.append([start_step, int(step_vals[-1])])
-
-    metrics = evaluate_predictions(out_df, sequences)
-    root_cause, triage_log = extract_triage_and_rca(out_df, test_df)
-
-    pred_cols = [
-        c for c in [
-            "timestep", "value", "baseline_value", "Predicted_Anomaly",
-            "Anomaly_Score", "Severity", "Anomaly_Pattern", "ground_truth"
-        ]
-        if c in out_df.columns
-    ]
-
-    return {
-        "status": "success",
-        "data_source": {
-            "type": "simulated_demo",
-            "label": "Simulated Telemetry Demo (Battery / Voltage / Thermal)",
-            "is_live": False,
-            "is_simulated": True,
-            "spacecraft": "Simulated Prototype Bus",
-            "channel": "SIM-PWR-THM",
-            "disclosure": (
-                "Clearly labelled simulated telemetry for prototype demonstration only. "
-                "Not real or live spacecraft data."
-            ),
-        },
-        "metrics": metrics,
-        "multi_channel": out_df.attrs.get("multi_channel_summary", {}),
-        "predictions": out_df[pred_cols].tail(200).to_dict(orient="records"),
-        "root_cause": root_cause,
-        "triage_log": triage_log,
-        "predictive_health": build_predictive_health(test_df, is_simulated=True),
-    }
+    return _format_response(
+        source_label="Simulated Power / Thermal Bus Demo",
+        source_type="simulated_demo",
+        disclosure="Clearly labelled simulated spacecraft power/thermal telemetry. Not live downlink.",
+        is_simulated=True,
+        train_df=train_df,
+        test_df_raw=test_df_raw,
+        detector_type=validated_detector,
+        threshold_pct=threshold_pct,
+        condition=validated_condition,
+        full_df=df,
+    )
 
 
 @app.post("/upload-telemetry", dependencies=[Depends(verify_api_key)])
-async def upload_custom_telemetry(
+async def upload_telemetry(
     file: UploadFile = File(...),
-    detector_type: str = Query(default="Isolation Forest (Unsupervised ML)"),
-    threshold_pct: float = Query(default=1.0, ge=0.5, le=10.0),
-):
-    detector_type = validate_detector_type(detector_type)
-
-    filename = file.filename or ""
-    if not (filename.endswith(".csv") or filename.endswith(".parquet")):
-        raise HTTPException(status_code=400, detail="Only .csv and .parquet files are supported.")
-
-    contents = await read_upload_with_limit(file, MAX_FILE_SIZE_BYTES)
+    detector_type: str = Query("Rolling Robust Baseline"),
+    threshold_pct: float = Query(1.0, ge=0.1, le=25.0),
+    condition: str = Query("nominal"),
+) -> dict:
+    validated_detector = _validate_detector_safe(detector_type)
+    validated_condition = _validate_condition(condition)
+    raw_bytes = await _read_upload_with_limit(file)
 
     try:
-        df = pd.read_csv(io.BytesIO(contents)) if filename.endswith(".csv") else pd.read_parquet(io.BytesIO(contents))
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to parse file: {str(e)}")
+        if (file.filename or "").lower().endswith(".parquet"):
+            import io
 
-    raw_df, feature_cols = prepare_dataframe_for_split(df)
+            df = pd.read_parquet(io.BytesIO(raw_bytes))
+        else:
+            import io
 
-    split_idx = int(len(raw_df) * 0.6)
-    split_idx = max(MIN_TRAIN_ROWS, min(split_idx, len(raw_df) - MIN_TEST_ROWS))
-    train_raw = raw_df.iloc[:split_idx].copy()
-    test_raw = raw_df.iloc[split_idx:].copy()
+            df = pd.read_csv(io.BytesIO(raw_bytes))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to parse telemetry file: {exc}") from exc
 
-    train_df, test_df = fit_and_apply_train_imputation(train_raw, test_raw, feature_cols)
-    out_df = run_detectors(train_df, test_df, feature_cols, detector_type=detector_type, threshold_pct=threshold_pct)
-    has_ground_truth = "ground_truth" in test_df.columns
+    if len(df) < 20:
+        raise HTTPException(status_code=400, detail="Telemetry file must contain at least 20 rows")
 
-    if has_ground_truth:
-        out_df["ground_truth"] = test_df["ground_truth"].fillna(0).astype(int).values
-        gt_vals = test_df["ground_truth"].fillna(0).astype(int).to_numpy()
-        step_vals = test_df["timestep"].to_numpy()
-        sequences = []
-        start_step = None
+    train_df, test_df = _split_chronological(df, train_ratio=0.6)
+    test_df_raw = inject_degraded_condition(test_df, condition=validated_condition, value_col="value")
 
-        for idx, flag in enumerate(gt_vals):
-            if flag == 1 and start_step is None:
-                start_step = int(step_vals[idx])
-            elif flag == 0 and start_step is not None:
-                sequences.append([start_step, int(step_vals[idx - 1])])
-                start_step = None
-
-        if start_step is not None:
-            sequences.append([start_step, int(step_vals[-1])])
-
-        metrics = evaluate_predictions(out_df, sequences)
-        disclosure = "User-uploaded telemetry file with ground-truth labels — supervised metrics dynamically computed."
-    else:
-        metrics = {
-            "precision": None,
-            "recall": None,
-            "f1": None,
-            "fpr": None,
-            "detected_sequences": None,
-            "total_sequences": None,
-            "mean_detection_delay": "N/A",
-        }
-        disclosure = "User-uploaded telemetry file without ground-truth labels — supervised metrics are N/A."
-
-    root_cause, triage_log = extract_triage_and_rca(out_df, test_df)
-
-    pred_cols = [
-        c for c in [
-            "timestep", "value", "baseline_value", "Predicted_Anomaly",
-            "Anomaly_Score", "Severity", "Anomaly_Pattern", "ground_truth"
-        ]
-        if c in out_df.columns
-    ]
-
-    return {
-        "status": "success",
-        "data_source": {
-            "type": "customer_upload",
-            "label": f"Uploaded Telemetry ({filename})",
-            "is_live": False,
-            "is_simulated": False,
-            "disclosure": disclosure,
-        },
-        "metrics": metrics,
-        "multi_channel": out_df.attrs.get("multi_channel_summary", {}),
-        "predictions": out_df[pred_cols].tail(200).to_dict(orient="records"),
-        "root_cause": root_cause,
-        "triage_log": triage_log,
-        "predictive_health": build_predictive_health(test_df, is_simulated=False),
-    }
+    return _format_response(
+        source_label=f"Uploaded Telemetry ({file.filename})",
+        source_type="customer_upload",
+        disclosure="User-uploaded telemetry file with causal train/test split and signal integrity audit.",
+        is_simulated=False,
+        train_df=train_df,
+        test_df_raw=test_df_raw,
+        detector_type=validated_detector,
+        threshold_pct=threshold_pct,
+        condition=validated_condition,
+        full_df=df,
+    )
