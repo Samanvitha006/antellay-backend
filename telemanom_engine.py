@@ -476,3 +476,131 @@ def evaluate_benchmark_channels(
                 "error": str(exc),
             })
     return summary_rows
+
+
+
+
+def inject_degraded_condition(test_df: pd.DataFrame, condition: str = "nominal", value_col: str = "value") -> pd.DataFrame:
+    """
+    Inject realistic telemetry degradation into the test window BEFORE causal imputation.
+    Supported: 'nominal', 'blackout_15', 'rf_noise', 'frozen_sensor'.
+    """
+    df = test_df.copy()
+    n = len(df)
+    if condition == "nominal" or n < 10 or value_col not in df.columns:
+        return df
+
+    vals = df[value_col].to_numpy(dtype=float)
+
+    if condition == "blackout_15":
+        # Create a contiguous 15% downlink blackout gap mid-window
+        gap_len = max(3, int(n * 0.15))
+        start = max(1, n // 3)
+        end = min(n - 1, start + gap_len)
+        vals[start:end] = np.nan
+        df[value_col] = vals
+
+    elif condition == "rf_noise":
+        # Inject an RF noise burst across 20% of the test window
+        rng = np.random.default_rng(42)
+        burst_len = max(4, int(n * 0.20))
+        start = max(1, n // 2 - burst_len // 2)
+        end = min(n, start + burst_len)
+        std = float(np.nanstd(vals)) or 1.0
+        vals[start:end] = vals[start:end] + rng.normal(0, 1.5 * std, size=end - start)
+        df[value_col] = vals
+
+    elif condition == "frozen_sensor":
+        # Repeat a stuck reading across 20% of the test window
+        freeze_len = max(4, int(n * 0.20))
+        start = max(1, n // 3)
+        end = min(n, start + freeze_len)
+        stuck_val = vals[start - 1]
+        vals[start:end] = stuck_val
+        df[value_col] = vals
+
+    return df
+
+
+def compute_signal_integrity(
+    raw_test_df: pd.DataFrame,
+    train_df: pd.DataFrame,
+    value_col: str = "value",
+    condition: str = "nominal",
+) -> dict:
+    """
+    Compute data-integrity metrics on the test window (before causal imputation fills NaNs).
+    """
+    if value_col not in raw_test_df.columns or len(raw_test_df) == 0:
+        return {
+            "condition_applied": condition,
+            "missing_pct": 0.0,
+            "imputed_count": 0,
+            "imputed_timesteps": [],
+            "flatline_count": 0,
+            "flatline_timesteps": [],
+            "noise_floor_ratio": 1.0,
+            "overall_status": "UNKNOWN",
+        }
+
+    test_vals = raw_test_df[value_col].to_numpy(dtype=float)
+    train_vals = train_df[value_col].to_numpy(dtype=float) if value_col in train_df.columns else test_vals
+    timesteps = (
+        raw_test_df["timestep"].to_numpy()
+        if "timestep" in raw_test_df.columns
+        else np.arange(len(test_vals))
+    )
+
+    # 1. Missing / imputed points
+    nan_mask = np.isnan(test_vals)
+    imputed_timesteps = [int(t) for t in timesteps[nan_mask]]
+    missing_pct = round(float(nan_mask.mean() * 100.0), 2)
+
+    # 2. Flatline / frozen sensor detection (3+ consecutive identical valid readings)
+    flatline_timesteps = []
+    run_len = 1
+    for i in range(1, len(test_vals)):
+        if (
+            not np.isnan(test_vals[i])
+            and not np.isnan(test_vals[i - 1])
+            and np.isclose(test_vals[i], test_vals[i - 1], atol=1e-9)
+        ):
+            run_len += 1
+            if run_len == 3:
+                flatline_timesteps.extend([int(timesteps[i - 2]), int(timesteps[i - 1]), int(timesteps[i])])
+            elif run_len > 3:
+                flatline_timesteps.append(int(timesteps[i]))
+        else:
+            run_len = 1
+    flatline_timesteps = sorted(set(flatline_timesteps))
+
+    # 3. High-frequency noise floor ratio (test diff std vs. train diff std)
+    test_diff = np.diff(test_vals[~nan_mask]) if np.sum(~nan_mask) > 2 else np.array([0.0])
+    train_valid = train_vals[~np.isnan(train_vals)]
+    train_diff = np.diff(train_valid) if len(train_valid) > 2 else np.array([1.0])
+    test_vol = float(np.std(test_diff)) if len(test_diff) > 0 else 0.0
+    train_vol = float(np.std(train_diff)) if len(train_diff) > 0 else 1.0
+    noise_ratio = round(test_vol / max(train_vol, 1e-6), 2)
+
+    # Overall status tag
+    if missing_pct >= 5.0:
+        status = "DEGRADED · DROPOUTS"
+    elif len(flatline_timesteps) >= 3:
+        status = "DEGRADED · FLATLINE"
+    elif noise_ratio >= 2.0:
+        status = "DEGRADED · HIGH NOISE"
+    else:
+        status = "CLEAN SIGNAL"
+
+    return {
+        "condition_applied": condition,
+        "missing_pct": missing_pct,
+        "imputed_count": len(imputed_timesteps),
+        "imputed_timesteps": imputed_timesteps,
+        "flatline_count": len(flatline_timesteps),
+        "flatline_timesteps": flatline_timesteps,
+        "noise_floor_ratio": noise_ratio,
+        "overall_status": status,
+    }
+
+
