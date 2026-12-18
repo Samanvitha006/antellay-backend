@@ -9,17 +9,6 @@ import pandas as pd
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
-from telemanom_engine import (
-    ALLOWED_DETECTORS,
-    BENCHMARK_CHANNELS,
-    DATA_DIR,
-    compute_signal_integrity,
-    evaluate_predictions,
-    generate_simulated_health_telemetry,
-    inject_degraded_condition,
-    load_channel_data,
-    run_detectors,
-)
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB streaming cap
 CHUNK_SIZE = 64 * 1024
