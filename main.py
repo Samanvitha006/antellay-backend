@@ -130,23 +130,22 @@ def _split_chronological(df: pd.DataFrame, train_ratio: float = 0.6) -> tuple[pd
 
 
 def _build_predictive_health(test_df: pd.DataFrame, preds_df: pd.DataFrame) -> dict:
-    batt_col = next((c for c in ("battery_pct", "value") if c in test_df.columns), None)
-    if batt_col is None or len(test_df) < 10:
+    if "battery_pct" not in test_df.columns or len(test_df) < 10:
         return {
             "available": False,
             "battery_level": "N/A",
             "time_to_critical": "N/A",
             "risk_level": "N/A",
-            "limitation": "Insufficient battery/SoC telemetry samples (requires >= 10).",
+            "limitation": "No battery_pct column in this telemetry source; SoC trend unavailable.",
         }
-    series = pd.to_numeric(test_df[batt_col], errors="coerce").dropna().to_numpy(dtype=float)
+    series = pd.to_numeric(test_df["battery_pct"], errors="coerce").dropna().to_numpy(dtype=float)
     if len(series) < 10:
         return {
             "available": False,
             "battery_level": "N/A",
             "time_to_critical": "N/A",
             "risk_level": "N/A",
-            "limitation": "Insufficient valid numeric samples for OLS trend.",
+            "limitation": "Insufficient valid battery_pct samples for OLS trend.",
         }
     tail = series[-20:]
     slope = float(np.polyfit(np.arange(len(tail)), tail, 1)[0])
@@ -170,8 +169,6 @@ def _build_predictive_health(test_df: pd.DataFrame, preds_df: pd.DataFrame) -> d
         "risk_level": risk,
         "limitation": f"OLS linear trend over {len(tail)} samples; prototype indicator only.",
     }
-
-
 def _build_triage_and_rca(preds_df: pd.DataFrame, multi_channel: dict) -> tuple[list[dict], dict]:
     flagged = preds_df[preds_df["Predicted_Anomaly"] == 1]
     triage_log = []
