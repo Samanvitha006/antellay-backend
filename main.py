@@ -12,7 +12,6 @@ from telemanom_engine import (
     BENCHMARK_CHANNELS,
     DATA_DIR,
     ALLOWED_DETECTORS,
-    build_predictive_health,
     compute_signal_integrity,
     extract_triage_and_rca,
     fit_and_apply_train_imputation,
