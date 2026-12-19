@@ -204,7 +204,27 @@ def _build_triage_and_rca(preds_df: pd.DataFrame, multi_channel: dict) -> tuple[
     }
     return triage_log, root_cause
 
+def _compute_stress_overlap(preds_df: pd.DataFrame, signal_integrity: dict) -> dict:
+    if "timestep" not in preds_df.columns or "Predicted_Anomaly" not in preds_df.columns:
+        return {
+            "condition": signal_integrity.get("condition_applied", "nominal"),
+            "flagged_in_imputed": 0,
+            "flagged_in_flatline": 0,
+            "noise_floor_ratio": signal_integrity.get("noise_floor_ratio", 1.0),
+        }
 
+    flagged_steps = set(
+        preds_df.loc[preds_df["Predicted_Anomaly"] == 1, "timestep"].astype(int).tolist()
+    )
+    imputed_steps = set(int(t) for t in (signal_integrity.get("imputed_timesteps") or []))
+    flatline_steps = set(int(t) for t in (signal_integrity.get("flatline_timesteps") or []))
+
+    return {
+        "condition": signal_integrity.get("condition_applied", "nominal"),
+        "flagged_in_imputed": len(flagged_steps & imputed_steps),
+        "flagged_in_flatline": len(flagged_steps & flatline_steps),
+        "noise_floor_ratio": signal_integrity.get("noise_floor_ratio", 1.0),
+    }
 def _format_response(
     source_label: str,
     source_type: str,
@@ -233,6 +253,7 @@ def _format_response(
         detector_type=detector_type,
         threshold_pct=threshold_pct,
     )
+    stress_summary = _compute_stress_overlap(preds_df, signal_integrity)
     metrics = evaluate_predictions(preds_df, anomaly_sequences)
     multi_channel = preds_df.attrs.get("multi_channel_summary", {})
     triage_log, root_cause = _build_triage_and_rca(preds_df, multi_channel)
@@ -266,6 +287,7 @@ def _format_response(
         "multi_channel": multi_channel,
         "predictive_health": predictive_health,
         "signal_integrity": signal_integrity,
+        "stress_summary": stress_summary,
     }
 
 
